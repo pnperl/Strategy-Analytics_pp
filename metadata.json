@@ -1,0 +1,6 @@
+{
+  "name": "TradeDesk",
+  "description": "Integrated trading and financial intelligence platform for Indian markets: real-time market monitoring, interactive charts, automatic chart-pattern recognition, screener, derivatives, signals, backtesting, portfolio, alerts, and live feed integration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

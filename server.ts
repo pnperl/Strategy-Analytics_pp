@@ -1,0 +1,1303 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import net from 'node:net';
+import dns from 'node:dns/promises';
+import {
+  generateMarketScan,
+  generateTradePlan,
+  getAiTelemetry,
+  type MarketScanItemInput,
+  type TradePlanRequest,
+} from './server/aiAdvisor.ts';
+import {
+  getSafetyNetStatus,
+  startBracketSafetyLoop,
+  syncTrackedPositions,
+  type TrackedPosition,
+} from './server/bracketSafetyNet.ts';
+import {
+  type FeedMode,
+  getAll14GrowwQuotes,
+  getCandles,
+  getExpiries,
+  getIstMarketState,
+  getLatestTicks,
+  getOptionChain,
+  getTickPollerStatus,
+  refreshContractLiveQuote,
+  resolveAllowedSymbol,
+  startAlternateTickPoller,
+  subscribeTicks,
+  trackPollerSymbol,
+} from './server/alternateFeeds.ts';
+import {
+  getLiveCalendar,
+  getLiveNews,
+  getNewsCalendarStatus,
+  startNewsCalendarPoller,
+} from './server/newsCalendar.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+const ROOT_DIR = process.cwd();
+const DATA_GZ_PATH = path.resolve(ROOT_DIR, 'server/data/td-data.json.gz');
+
+interface YahooMapEntry {
+  id: string;
+  yahoo: string;
+  name: string;
+  kind: string;
+}
+
+interface NormalizedTick {
+  ltp: number;
+  prev?: number;
+  chg?: number;
+  pct?: number;
+  o?: number;
+  h?: number;
+  l?: number;
+  v?: number;
+  t?: number;
+}
+
+let cachedGzBuffer: Buffer | null = null;
+let yahooSymbolMap: Record<string, YahooMapEntry> = {};
+let datasetMeta: { asof?: string; built?: string; symbolCount: number } = { symbolCount: 0 };
+
+function loadDatasetIndex() {
+  if (!fs.existsSync(DATA_GZ_PATH)) {
+    console.warn('[TradeDesk] Missing dataset:', DATA_GZ_PATH);
+    return;
+  }
+  cachedGzBuffer = fs.readFileSync(DATA_GZ_PATH);
+  const parsed = JSON.parse(zlib.gunzipSync(cachedGzBuffer).toString('utf8')) as {
+    meta?: { asof?: string; built?: string };
+    s?: Record<string, { n?: string; y?: string; k?: string }>;
+  };
+  const symbols = parsed.s || {};
+  const map: Record<string, YahooMapEntry> = {};
+  for (const [id, info] of Object.entries(symbols)) {
+    if (info && info.y) {
+      map[id.toUpperCase()] = {
+        id,
+        yahoo: info.y,
+        name: info.n || id,
+        kind: info.k || 'eq',
+      };
+    }
+  }
+  yahooSymbolMap = map;
+  datasetMeta = {
+    asof: parsed.meta?.asof,
+    built: parsed.meta?.built,
+    symbolCount: Object.keys(symbols).length,
+  };
+  console.log(
+    `[TradeDesk] Indexed ${datasetMeta.symbolCount} symbols (as of ${datasetMeta.asof || 'unknown'})`
+  );
+}
+
+loadDatasetIndex();
+
+// --- In-memory live quote cache & full-universe background sweep ---
+const QUOTE_CACHE_TTL_MS = 30_000;
+const UNIVERSE_STALE_MS = 90_000;
+const UNIVERSE_POLL_MS = 2 * 60_000;
+const quoteCache = new Map<string, { tick: NormalizedTick; fetchedAt: number }>();
+
+const PRIORITY_SYMBOLS = [
+  'NIFTY50',
+  'NIFTYBANK',
+  'SENSEX',
+  'INDIAVIX',
+  'NIFTYIT',
+  'USDINR',
+  'GOLD',
+  'UST10Y',
+  'SP500',
+  'BRENT',
+  'NIFTYNXT50',
+  'NIFTYMID50',
+  'NIFTY100',
+  'NIFTY500',
+  'NIFTYPHARMA',
+  'NIFTYAUTO',
+  'NIFTYPSUBANK',
+  'NIFTYFMCG',
+  'NIFTYMETAL',
+  'NIFTYREALTY',
+  'NIFTYENERGY',
+  'NASDAQ',
+  'DJI',
+  'NIKKEI225',
+  'HANGSENG',
+  'FTSE100',
+  'DAX',
+  'SILVER',
+  'WTI',
+  'EURINR',
+  'GBPINR',
+  'DXY',
+];
+
+let universeMeta: {
+  sweeping: boolean;
+  lastSweepAt: number;
+  updatedAt: string | null;
+  asof: string | null;
+  liveCount: number;
+  failedCount: number;
+} = {
+  sweeping: false,
+  lastSweepAt: 0,
+  updatedAt: null,
+  asof: datasetMeta.asof || null,
+  liveCount: 0,
+  failedCount: 0,
+};
+
+let activeSweepPromise: Promise<void> | null = null;
+
+function computeAsofFromTicks(ticks: Iterable<NormalizedTick>): string | undefined {
+  let latestTs = 0;
+  for (const tk of ticks) {
+    if (tk.t && tk.t > latestTs) latestTs = tk.t;
+  }
+  if (!latestTs) return datasetMeta.asof;
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(latestTs));
+}
+
+async function fetchYahooChartQuote(yahooSym: string): Promise<NormalizedTick | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      yahooSym
+    )}?interval=1d&range=2d`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; TradeDesk/1.0)',
+        Accept: 'application/json',
+      },
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      chart?: {
+        result?: Array<{
+          meta?: {
+            regularMarketPrice?: number;
+            chartPreviousClose?: number;
+            previousClose?: number;
+            regularMarketDayHigh?: number;
+            regularMarketDayLow?: number;
+            regularMarketVolume?: number;
+            regularMarketTime?: number;
+          };
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const res = json.chart?.result?.[0];
+    const meta = res?.meta;
+    if (!meta || typeof meta.regularMarketPrice !== 'number' || !Number.isFinite(meta.regularMarketPrice)) {
+      return null;
+    }
+    const ltp = meta.regularMarketPrice;
+    const prev = meta.previousClose ?? meta.chartPreviousClose ?? ltp;
+    const chg = prev ? ltp - prev : 0;
+    const pct = prev ? (chg / prev) * 100 : 0;
+    const q = res?.indicators?.quote?.[0];
+    const opens = (q?.open || []).filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    const highs = (q?.high || []).filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    const lows = (q?.low || []).filter((x): x is number => typeof x === 'number' && Number.isFinite(x));
+    const lastOpen = opens.length ? opens[opens.length - 1] : undefined;
+    const lastHigh = meta.regularMarketDayHigh ?? (highs.length ? highs[highs.length - 1] : undefined);
+    const lastLow = meta.regularMarketDayLow ?? (lows.length ? lows[lows.length - 1] : undefined);
+    return {
+      ltp,
+      prev,
+      chg,
+      pct,
+      o: lastOpen,
+      h: lastHigh,
+      l: lastLow,
+      v: meta.regularMarketVolume,
+      t: meta.regularMarketTime ? meta.regularMarketTime * 1000 : Date.now(),
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBatchIntoCache(
+  entries: YahooMapEntry[],
+  batchSize = 24,
+  pauseMs = 0
+): Promise<{ okCount: number; failedIds: string[] }> {
+  let okCount = 0;
+  const failedIds: string[] = [];
+  const now = Date.now();
+  for (let i = 0; i < entries.length; i += batchSize) {
+    const batch = entries.slice(i, i + batchSize);
+    const settled = await Promise.allSettled(
+      batch.map(async (entry) => {
+        const tick = await fetchYahooChartQuote(entry.yahoo);
+        return { id: entry.id.toUpperCase(), tick };
+      })
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled' && item.value.tick) {
+        quoteCache.set(item.value.id, { tick: item.value.tick, fetchedAt: now });
+        okCount++;
+      } else if (item.status === 'fulfilled') {
+        failedIds.push(item.value.id);
+      }
+    }
+    if (pauseMs > 0 && i + batchSize < entries.length) {
+      await new Promise((r) => setTimeout(r, pauseMs));
+    }
+  }
+  return { okCount, failedIds };
+}
+
+function getAllUniverseEntriesOrdered(): YahooMapEntry[] {
+  const seen = new Set<string>();
+  const ordered: YahooMapEntry[] = [];
+  for (const id of PRIORITY_SYMBOLS) {
+    const key = id.toUpperCase();
+    if (yahooSymbolMap[key] && !seen.has(key)) {
+      seen.add(key);
+      ordered.push(yahooSymbolMap[key]);
+    }
+  }
+  for (const [key, entry] of Object.entries(yahooSymbolMap)) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      ordered.push(entry);
+    }
+  }
+  return ordered;
+}
+
+function getUniverseLiveCount(): number {
+  let count = 0;
+  for (const key of Object.keys(yahooSymbolMap)) {
+    if (quoteCache.has(key)) count++;
+  }
+  return count;
+}
+
+function refreshUniverseQuotes(force = false): Promise<void> {
+  if (activeSweepPromise) return activeSweepPromise;
+  const now = Date.now();
+  if (!force && universeMeta.liveCount > 0 && now - universeMeta.lastSweepAt < UNIVERSE_STALE_MS) {
+    return Promise.resolve();
+  }
+
+  activeSweepPromise = (async () => {
+    universeMeta.sweeping = true;
+    try {
+      const allEntries = getAllUniverseEntriesOrdered();
+      const targetEntries = force
+        ? allEntries
+        : allEntries.filter((e) => {
+            const cached = quoteCache.get(e.id.toUpperCase());
+            return !cached || Date.now() - cached.fetchedAt >= UNIVERSE_STALE_MS;
+          });
+      const { failedIds } = await fetchBatchIntoCache(targetEntries, 24, 25);
+      // Retry any transient failures once with smaller concurrency
+      let finalFailed = failedIds;
+      if (failedIds.length > 0 && failedIds.length <= 120) {
+        const retryEntries = failedIds
+          .map((id) => yahooSymbolMap[id])
+          .filter((e): e is YahooMapEntry => Boolean(e));
+        const retry = await fetchBatchIntoCache(retryEntries, 8, 50);
+        finalFailed = retry.failedIds;
+      }
+      const tickValues = Array.from(quoteCache.values()).map((c) => c.tick);
+      const universeLiveCount = getUniverseLiveCount();
+      universeMeta = {
+        sweeping: false,
+        lastSweepAt: Date.now(),
+        updatedAt: new Date().toISOString(),
+        asof: computeAsofFromTicks(tickValues) || datasetMeta.asof || null,
+        liveCount: universeLiveCount,
+        failedCount: finalFailed.length,
+      };
+      console.log(
+        `[TradeDesk] Live universe sync complete: ${universeMeta.liveCount}/${allEntries.length} symbols (as of ${universeMeta.asof}${finalFailed.length ? `, skipped: ${finalFailed.length}` : ''})`
+      );
+    } catch (err) {
+      universeMeta.sweeping = false;
+      console.error('[TradeDesk] Live universe sync error:', err);
+    } finally {
+      activeSweepPromise = null;
+    }
+  })();
+
+  return activeSweepPromise;
+}
+
+// Kick off non-blocking warmup sweep on boot & keep the full 561-symbol universe fresh
+setTimeout(() => {
+  refreshUniverseQuotes(true).catch(() => {});
+}, 1000);
+setInterval(() => {
+  refreshUniverseQuotes(true).catch(() => {});
+}, UNIVERSE_POLL_MS).unref();
+
+const DEFAULT_TICKER_SYMBOLS = [
+  'NIFTY50',
+  'NIFTYBANK',
+  'SENSEX',
+  'INDIAVIX',
+  'USDINR',
+  'GOLD',
+  'UST10Y',
+  'NIFTYIT',
+  'SP500',
+  'BRENT',
+];
+
+// --- Flattrade Oracle Cloud Live Feed URL validation (SSRF guard) ---
+function isPrivateIp(ip: string): boolean {
+  if (net.isIPv4(ip)) {
+    const parts = ip.split('.').map(Number);
+    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(ip)) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::' || low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80')) {
+      return true;
+    }
+    if (low.startsWith('::ffff:')) {
+      return isPrivateIp(low.slice(7));
+    }
+    return false;
+  }
+  return true;
+}
+
+async function validateExternalFeedUrl(rawUrl: string): Promise<{ ok: true; url: URL } | { ok: false; reason: string }> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return { ok: false, reason: 'Enter a valid http:// or https:// URL.' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'Only http:// and https:// feed URLs are allowed.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    return { ok: false, reason: 'Local/internal hostnames are not permitted.' };
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) {
+      return { ok: false, reason: 'Private or loopback IP addresses are not permitted.' };
+    }
+    return { ok: true, url: parsed };
+  }
+  try {
+    const resolved = await dns.lookup(host, { all: true });
+    if (!resolved.length || resolved.some((r) => isPrivateIp(r.address))) {
+      return { ok: false, reason: 'Host resolves to a restricted network address.' };
+    }
+  } catch {
+    return { ok: false, reason: 'Could not resolve feed hostname.' };
+  }
+  return { ok: true, url: parsed };
+}
+
+function normalizeFlattradePayload(payload: unknown): {
+  source: string;
+  updated_at: string;
+  ticks: Record<string, NormalizedTick>;
+} {
+  const out: Record<string, NormalizedTick> = {};
+  const obj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
+  const rawTicks = (
+    obj.ticks && typeof obj.ticks === 'object'
+      ? obj.ticks
+      : obj.data && typeof obj.data === 'object'
+      ? obj.data
+      : obj
+  ) as Record<string, unknown>;
+
+  const aliasMap: Record<string, string> = {
+    NIFTY: 'NIFTY50',
+    'NIFTY 50': 'NIFTY50',
+    BANKNIFTY: 'NIFTYBANK',
+    'BANK NIFTY': 'NIFTYBANK',
+    FINNIFTY: 'NIFTYBANK',
+    SENSEX: 'SENSEX',
+    INDIAVIX: 'INDIAVIX',
+    'INDIA VIX': 'INDIAVIX',
+    USDINR: 'USDINR',
+    'USD/INR': 'USDINR',
+  };
+
+  for (const [rawKey, val] of Object.entries(rawTicks)) {
+    if (['source_ip', 'updated_at', 'source', 'timestamp'].includes(rawKey)) continue;
+    const upper = rawKey.toUpperCase().replace(/-EQ$/i, '').trim();
+    const mapped = aliasMap[upper] || upper;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      out[mapped] = { ltp: val };
+    } else if (val && typeof val === 'object') {
+      const t = val as Record<string, unknown>;
+      const ltp = Number(t.ltp ?? t.lp ?? t.price ?? t.last ?? t.c);
+      if (!Number.isFinite(ltp) || ltp <= 0) continue;
+      const prev = Number(t.prev ?? t.c_prev ?? t.previousClose ?? t.pc);
+      const o = Number(t.o ?? t.open);
+      const h = Number(t.h ?? t.high);
+      const l = Number(t.l ?? t.low);
+      const v = Number(t.v ?? t.volume ?? t.vol);
+      const pct = Number(t.pct ?? t.pc_chg ?? t.changePct);
+      out[mapped] = {
+        ltp,
+        prev: Number.isFinite(prev) && prev > 0 ? prev : undefined,
+        o: Number.isFinite(o) && o > 0 ? o : undefined,
+        h: Number.isFinite(h) && h > 0 ? h : undefined,
+        l: Number.isFinite(l) && l > 0 ? l : undefined,
+        v: Number.isFinite(v) && v >= 0 ? v : undefined,
+        pct: Number.isFinite(pct) ? pct : undefined,
+        t: Date.now(),
+      };
+    }
+  }
+
+  const sourceIp = typeof obj.source_ip === 'string' ? `Flattrade (${obj.source_ip})` : 'Flattrade Oracle';
+  const updatedAt = typeof obj.updated_at === 'string' ? obj.updated_at : new Date().toISOString();
+  return { source: sourceIp, updated_at: updatedAt, ticks: out };
+}
+
+let flattradeFeedUrl = (process.env.FLATTRADE_FEED_URL || '').trim();
+
+const app = express();
+app.use(express.json({ limit: '64kb' }));
+
+// Health check
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    asof: datasetMeta.asof,
+    built: datasetMeta.built,
+    symbols: datasetMeta.symbolCount,
+    liveCount: getUniverseLiveCount(),
+    liveAsof: universeMeta.asof,
+    sweeping: universeMeta.sweeping,
+    flattradeConfigured: Boolean(flattradeFeedUrl),
+  });
+});
+
+// Serve the real compressed TradeDesk market dataset (6.26 MB gzip -> 16.8 MB JSON)
+app.get('/api/td-data', (req: Request, res: Response) => {
+  if (!cachedGzBuffer) {
+    res.status(503).json({ error: 'Market dataset not available.' });
+    return;
+  }
+  const acceptEncoding = String(req.headers['accept-encoding'] || '');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  if (acceptEncoding.includes('gzip')) {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Encoding', 'gzip');
+    res.send(cachedGzBuffer);
+  } else {
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.send(cachedGzBuffer);
+  }
+});
+
+// Live Yahoo Finance quote bridge (supports ?scope=all for full 561-symbol universe, or ?symbols=... up to 600)
+app.get('/api/live/quotes', async (req: Request, res: Response) => {
+  const scope = String(req.query.scope || '').trim().toLowerCase();
+  const rawList = String(req.query.symbols || '').trim();
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const totalSymbols = Object.keys(yahooSymbolMap).length;
+
+  if (scope === 'all' || rawList.toLowerCase() === 'all') {
+    if (force) {
+      await refreshUniverseQuotes(true);
+    } else if (getUniverseLiveCount() < Math.min(200, totalSymbols)) {
+      // Initial cold boot: wait for sweep to populate cache so first full-universe fetch gets real prices
+      await refreshUniverseQuotes(false);
+    } else if (Date.now() - universeMeta.lastSweepAt >= UNIVERSE_STALE_MS) {
+      // Warm cache: serve immediately, refresh in background
+      refreshUniverseQuotes(false).catch(() => {});
+    }
+
+    const ticks: Record<string, NormalizedTick> = {};
+    for (const [id, entry] of quoteCache.entries()) {
+      ticks[id] = entry.tick;
+    }
+    const universeLiveCount = getUniverseLiveCount();
+    const asof = computeAsofFromTicks(Object.values(ticks)) || universeMeta.asof || datasetMeta.asof;
+    res.json({
+      ok: universeLiveCount > 0,
+      source: 'Yahoo Finance',
+      updated_at: universeMeta.updatedAt || new Date().toISOString(),
+      asof,
+      count: universeLiveCount,
+      totalSymbols,
+      requested: totalSymbols,
+      failedCount: Math.max(0, totalSymbols - universeLiveCount),
+      sweeping: universeMeta.sweeping,
+      ticks,
+    });
+    return;
+  }
+
+  const requested = rawList
+    ? Array.from(
+        new Set(
+          rawList
+            .split(',')
+            .map((s) => s.trim().toUpperCase())
+            .filter(Boolean)
+        )
+      ).slice(0, 600)
+    : DEFAULT_TICKER_SYMBOLS;
+
+  const now = Date.now();
+  const ticks: Record<string, NormalizedTick> = {};
+  const toFetch: YahooMapEntry[] = [];
+
+  for (const id of requested) {
+    const cached = quoteCache.get(id);
+    if (!force && cached && now - cached.fetchedAt < QUOTE_CACHE_TTL_MS) {
+      ticks[id] = cached.tick;
+    } else if (yahooSymbolMap[id]) {
+      toFetch.push(yahooSymbolMap[id]);
+    }
+  }
+
+  let failedCount = 0;
+  if (toFetch.length > 0) {
+    const result = await fetchBatchIntoCache(toFetch, 20, 0);
+    failedCount = result.failedIds.length;
+    for (const entry of toFetch) {
+      const c = quoteCache.get(entry.id.toUpperCase());
+      if (c) ticks[entry.id.toUpperCase()] = c.tick;
+    }
+  }
+
+  const asof = computeAsofFromTicks(Object.values(ticks)) || datasetMeta.asof;
+
+  res.json({
+    ok: Object.keys(ticks).length > 0,
+    source: 'Yahoo Finance',
+    updated_at: new Date().toISOString(),
+    asof,
+    count: Object.keys(ticks).length,
+    totalSymbols,
+    requested: requested.length,
+    failedCount,
+    sweeping: universeMeta.sweeping,
+    ticks,
+  });
+});
+
+// Server-side ECB FX rates proxy (avoids browser CORS / iframe network failures)
+let fxCache: { data: unknown; fetchedAt: number } | null = null;
+app.get('/api/live/fx', async (_req: Request, res: Response) => {
+  const now = Date.now();
+  if (fxCache && now - fxCache.fetchedAt < 5 * 60_000) {
+    res.json(fxCache.data);
+    return;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const resp = await fetch(
+      'https://api.frankfurter.dev/v1/latest?base=USD&symbols=INR,EUR,GBP,JPY,CNY,CHF,AUD,CAD',
+      { signal: controller.signal, headers: { Accept: 'application/json' } }
+    );
+    if (!resp.ok) {
+      res.status(502).json({ error: `ECB FX service returned HTTP ${resp.status}` });
+      return;
+    }
+    const data = await resp.json();
+    fxCache = { data, fetchedAt: now };
+    res.json(data);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to fetch FX rates';
+    res.status(502).json({ error: msg });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// Flattrade Oracle Cloud Feed proxy
+app.get('/api/live/flattrade', async (req: Request, res: Response) => {
+  const overrideUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  const targetUrl = overrideUrl || flattradeFeedUrl;
+  if (!targetUrl) {
+    res.status(400).json({ error: 'No Flattrade feed URL configured yet.' });
+    return;
+  }
+  const check = await validateExternalFeedUrl(targetUrl);
+  if (!check.ok) {
+    res.status(400).json({ error: check.reason });
+    return;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const upstream = await fetch(check.url.toString(), {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!upstream.ok) {
+      res.status(502).json({ error: `Feed returned HTTP ${upstream.status}` });
+      return;
+    }
+    const payload = await upstream.json();
+    const normalized = normalizeFlattradePayload(payload);
+    if (!Object.keys(normalized.ticks).length) {
+      res.status(422).json({ error: 'Feed connected, but no valid numeric ticks were found.' });
+      return;
+    }
+    res.json({
+      ...normalized,
+      count: Object.keys(normalized.ticks).length,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : 'Unable to reach feed URL';
+    res.status(502).json({ error: `Could not connect to Flattrade feed: ${message}` });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+app.post('/api/live/flattrade/config', async (req: Request, res: Response) => {
+  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  if (!url) {
+    flattradeFeedUrl = '';
+    res.json({ ok: true, configured: false });
+    return;
+  }
+  const check = await validateExternalFeedUrl(url);
+  if (!check.ok) {
+    res.status(400).json({ error: check.reason });
+    return;
+  }
+  flattradeFeedUrl = check.url.toString();
+  res.json({ ok: true, configured: true, url: flattradeFeedUrl });
+});
+
+// --- 14 F&O / MCX Symbols Live Quote & Intraday Bridge (Yahoo + INR unit scaling) ---
+const FNO_YAHOO_DEFS: Array<{
+  id: string;
+  yahoo: string;
+  tdId: string;
+  scaleUsdInr?: boolean;
+  unitFactor?: number;
+  fallbackSpot: number;
+}> = [
+  { id: 'NIFTY', yahoo: '^NSEI', tdId: 'NIFTY50', fallbackSpot: 24500 },
+  { id: 'BANKNIFTY', yahoo: '^NSEBANK', tdId: 'NIFTYBANK', fallbackSpot: 52200 },
+  { id: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', tdId: 'NIFTYBANK', fallbackSpot: 23800 },
+  { id: 'SENSEX', yahoo: '^BSESN', tdId: 'SENSEX', fallbackSpot: 80800 },
+  { id: 'CRUDEOIL', yahoo: 'CL=F', tdId: 'WTI', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 6050 },
+  { id: 'CRUDEOILM', yahoo: 'CL=F', tdId: 'WTI', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 6050 },
+  { id: 'NATURALGAS', yahoo: 'NG=F', tdId: 'NATGAS', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 268 },
+  { id: 'NATGASMINI', yahoo: 'NG=F', tdId: 'NATGAS', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 268 },
+  { id: 'GOLD', yahoo: 'GC=F', tdId: 'GOLD', scaleUsdInr: true, unitFactor: 0.321507, fallbackSpot: 77400 },
+  { id: 'GOLDM', yahoo: 'GC=F', tdId: 'GOLD', scaleUsdInr: true, unitFactor: 0.321507, fallbackSpot: 77400 },
+  { id: 'SILVER', yahoo: 'SI=F', tdId: 'SILVER', scaleUsdInr: true, unitFactor: 32.1507, fallbackSpot: 91200 },
+  { id: 'SILVERM', yahoo: 'SI=F', tdId: 'SILVER', scaleUsdInr: true, unitFactor: 32.1507, fallbackSpot: 91200 },
+  { id: 'COPPER', yahoo: 'HG=F', tdId: 'COPPER', scaleUsdInr: true, unitFactor: 2.20462, fallbackSpot: 832 },
+  { id: 'ZINC', yahoo: 'HG=F', tdId: 'COPPER', scaleUsdInr: true, unitFactor: 0.725, fallbackSpot: 274 },
+];
+
+const fnoQuoteCache = new Map<string, { tick: NormalizedTick; fetchedAt: number }>();
+
+function getUsdInrRate(): number {
+  const cached = quoteCache.get('USDINR')?.tick?.ltp;
+  if (cached && cached > 60 && cached < 120) return cached;
+  return 85.2;
+}
+
+app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.forceFresh === '1';
+  const mode = String(req.query.mode || 'groww').trim().toLowerCase();
+  const now = Date.now();
+  const usdInr = getUsdInrRate();
+
+  // Default to live Groww 14-symbol feed (with automatic per-symbol Yahoo parity fallback)
+  if (mode === 'groww') {
+    try {
+      const groww = await getAll14GrowwQuotes(force);
+      if (groww.ok && groww.liveCount > 0) {
+        for (const [id, q] of Object.entries(groww.quotes)) {
+          quoteCache.set(id, {
+            tick: { ltp: q.ltp, prev: q.prev, chg: q.chg, pct: q.pct, t: q.t },
+            fetchedAt: now,
+          });
+        }
+        res.json({
+          ok: true,
+          source: groww.source,
+          usdInr,
+          liveCount: groww.liveCount,
+          updatedAt: new Date().toISOString(),
+          quotes: groww.quotes,
+        });
+        return;
+      }
+    } catch {
+      // fall through to Yahoo bridge below
+    }
+  }
+
+  const out: Record<string, NormalizedTick> = {};
+  let liveHits = 0;
+
+  // Deduplicate Yahoo upstream requests across mini/standard pairs
+  const uniqueTickers = Array.from(new Set(FNO_YAHOO_DEFS.map((d) => d.yahoo)));
+  const rawByTicker = new Map<string, NormalizedTick>();
+
+  await Promise.allSettled(
+    uniqueTickers.map(async (ticker) => {
+      const cacheKey = `RAW_${ticker}`;
+      const hit = fnoQuoteCache.get(cacheKey);
+      if (!force && hit && now - hit.fetchedAt < 25_000) {
+        rawByTicker.set(ticker, hit.tick);
+        return;
+      }
+      const tk = await fetchYahooChartQuote(ticker);
+      if (tk) {
+        fnoQuoteCache.set(cacheKey, { tick: tk, fetchedAt: now });
+        rawByTicker.set(ticker, tk);
+      } else if (hit) {
+        rawByTicker.set(ticker, hit.tick);
+      }
+    })
+  );
+
+  for (const def of FNO_YAHOO_DEFS) {
+    const raw = rawByTicker.get(def.yahoo) || quoteCache.get(def.tdId)?.tick;
+    if (raw && Number.isFinite(raw.ltp) && raw.ltp > 0) {
+      const mult = def.scaleUsdInr ? usdInr * (def.unitFactor || 1) : 1;
+      const ltp = Number((raw.ltp * mult).toFixed(2));
+      const prev = raw.prev ? Number((raw.prev * mult).toFixed(2)) : ltp;
+      out[def.id] = {
+        ltp,
+        prev,
+        chg: Number((ltp - prev).toFixed(2)),
+        pct: prev > 0 ? Number((((ltp - prev) / prev) * 100).toFixed(2)) : 0,
+        o: raw.o ? Number((raw.o * mult).toFixed(2)) : undefined,
+        h: raw.h ? Number((raw.h * mult).toFixed(2)) : undefined,
+        l: raw.l ? Number((raw.l * mult).toFixed(2)) : undefined,
+        v: raw.v,
+        t: raw.t || now,
+      };
+      // Store scaled value for server-side bracket safety net
+      quoteCache.set(def.id, { tick: out[def.id], fetchedAt: now });
+      liveHits++;
+    } else {
+      out[def.id] = {
+        ltp: def.fallbackSpot,
+        prev: def.fallbackSpot,
+        chg: 0,
+        pct: 0,
+        t: now,
+      };
+    }
+  }
+
+  res.json({
+    ok: true,
+    source: liveHits > 0 ? 'Yahoo Alternate' : 'Sample Fallback',
+    usdInr,
+    liveCount: liveHits,
+    updatedAt: new Date().toISOString(),
+    quotes: out,
+  });
+});
+
+// --- New Groww-First SSRF-Safe F&O Endpoints (default mode="groww") ---
+function parseMode(raw: unknown): FeedMode {
+  const m = String(raw || 'groww').trim().toLowerCase();
+  if (m === 'yahoo' || m === 'sample') return m;
+  return 'groww';
+}
+
+app.get('/api/expiries', async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
+  if (!resolveAllowedSymbol(symbol)) {
+    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+  const mode = parseMode(req.query.mode);
+  const forceFresh = req.query.forceFresh === '1' || req.query.forceFresh === 'true';
+  try {
+    const data = await getExpiries(symbol, mode, forceFresh);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load expiries' });
+  }
+});
+
+app.get('/api/option-chain', async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
+  if (!resolveAllowedSymbol(symbol)) {
+    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+  trackPollerSymbol(symbol);
+  const mode = parseMode(req.query.mode);
+  const expiry = typeof req.query.expiry === 'string' ? req.query.expiry : undefined;
+  const count = req.query.count ? Number(req.query.count) : 10;
+  const forceFresh = req.query.forceFresh === '1' || req.query.forceFresh === 'true';
+  try {
+    const chain = await getOptionChain(symbol, { expiry, count, mode, forceFresh });
+    quoteCache.set(chain.symbol, {
+      tick: { ltp: chain.spot, prev: chain.spotPrevClose, chg: chain.dayChg, pct: chain.dayChgPct, t: Date.now() },
+      fetchedAt: Date.now(),
+    });
+    res.json({ ok: true, ...chain });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load option chain' });
+  }
+});
+
+app.get('/api/candles', async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
+  if (!resolveAllowedSymbol(symbol)) {
+    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+  const mode = parseMode(req.query.mode);
+  const interval = String(req.query.interval || req.query.tf || '5m');
+  const contractSymbol = typeof req.query.contract === 'string' ? req.query.contract : undefined;
+  const token = typeof req.query.token === 'string' ? req.query.token : undefined;
+  const exchange = typeof req.query.exchange === 'string' ? req.query.exchange : undefined;
+  const expiry = typeof req.query.expiry === 'string' ? req.query.expiry : undefined;
+  const strike = req.query.strike ? Number(req.query.strike) : undefined;
+  const typeRaw = String(req.query.type || '').toUpperCase();
+  const type = typeRaw === 'CE' || typeRaw === 'PE' ? typeRaw : undefined;
+  const forceFresh = req.query.forceFresh === '1' || req.query.forceFresh === 'true';
+  try {
+    const out = await getCandles(symbol, {
+      interval,
+      mode,
+      contractSymbol,
+      token,
+      exchange,
+      expiry,
+      strike: Number.isFinite(strike) ? strike : undefined,
+      type,
+      forceFresh,
+    });
+    res.json({ ok: out.candles.length > 0, ...out });
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load candles' });
+  }
+});
+
+// Uncached fresh quote helper exposed for pre-trade execution & bracket checks
+app.get('/api/live/contract-quote', async (req: Request, res: Response) => {
+  const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
+  if (!resolveAllowedSymbol(symbol)) {
+    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    return;
+  }
+  const typeRaw = String(req.query.type || '').toUpperCase();
+  try {
+    const q = await refreshContractLiveQuote({
+      symbol,
+      expiry: typeof req.query.expiry === 'string' ? req.query.expiry : undefined,
+      strike: req.query.strike ? Number(req.query.strike) : undefined,
+      type: typeRaw === 'CE' || typeRaw === 'PE' ? typeRaw : undefined,
+      contractSymbol: typeof req.query.contract === 'string' ? req.query.contract : undefined,
+      mode: parseMode(req.query.mode),
+    });
+    res.json(q);
+  } catch (err) {
+    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Quote refresh failed' });
+  }
+});
+
+// Real-time normalized tick broadcast stream (SSE, zero external dependencies)
+app.get('/api/live/ticks/latest', (_req: Request, res: Response) => {
+  res.json({ ok: true, count: getLatestTicks().length, ticks: getLatestTicks() });
+});
+
+app.get('/api/live/ticks/stream', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const initial = getLatestTicks();
+  if (initial.length) {
+    res.write(`data: ${JSON.stringify({ type: 'snapshot', ticks: initial.slice(0, 120) })}\n\n`);
+  }
+
+  const unsubscribe = subscribeTicks((batch) => {
+    try {
+      res.write(`data: ${JSON.stringify({ type: 'ticks', ticks: batch.slice(0, 60) })}\n\n`);
+    } catch {
+      unsubscribe();
+    }
+  });
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      unsubscribe();
+    }
+  }, 20_000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    unsubscribe();
+  });
+});
+
+// Upgrade /api/live/intraday to reuse Groww-first /api/candles logic
+app.get('/api/live/intraday', async (req: Request, res: Response) => {
+  const sym = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
+  const tf = String(req.query.tf || '5m').trim();
+  const mode = parseMode(req.query.mode);
+  if (resolveAllowedSymbol(sym)) {
+    try {
+      const out = await getCandles(sym, { interval: tf, mode });
+      res.json({
+        ok: out.candles.length > 0,
+        symbol: out.symbol,
+        tf: out.interval,
+        source: out.sourceLabel,
+        candles: out.candles,
+      });
+      return;
+    } catch {
+      // fall through to Yahoo chart fallback below
+    }
+  }
+  const def = FNO_YAHOO_DEFS.find((d) => d.id === sym) || FNO_YAHOO_DEFS[0];
+  const intervalMap: Record<string, { interval: string; range: string }> = {
+    '1m': { interval: '1m', range: '1d' },
+    '5m': { interval: '5m', range: '5d' },
+    '15m': { interval: '15m', range: '1mo' },
+    '60m': { interval: '60m', range: '1mo' },
+  };
+  const cfg = intervalMap[tf] || intervalMap['5m'];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  try {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(
+      def.yahoo
+    )}?interval=${cfg.interval}&range=${cfg.range}`;
+    const resp = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; TradeDesk/1.0)', Accept: 'application/json' },
+    });
+    if (!resp.ok) {
+      res.json({ ok: false, candles: [], source: 'fallback' });
+      return;
+    }
+    const json = (await resp.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+    const r = json.chart?.result?.[0];
+    const ts = r?.timestamp || [];
+    const q = r?.indicators?.quote?.[0];
+    if (!ts.length || !q) {
+      res.json({ ok: false, candles: [], source: 'fallback' });
+      return;
+    }
+    const mult = def.scaleUsdInr ? getUsdInrRate() * (def.unitFactor || 1) : 1;
+    const candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+    for (let i = 0; i < ts.length; i++) {
+      const o = q.open?.[i];
+      const h = q.high?.[i];
+      const l = q.low?.[i];
+      const c = q.close?.[i];
+      if (o == null || h == null || l == null || c == null) continue;
+      if (!Number.isFinite(c) || c <= 0) continue;
+      candles.push({
+        t: ts[i] * 1000,
+        o: Number((o * mult).toFixed(2)),
+        h: Number((h * mult).toFixed(2)),
+        l: Number((l * mult).toFixed(2)),
+        c: Number((c * mult).toFixed(2)),
+        v: Number(q.volume?.[i] || 0),
+      });
+    }
+    res.json({
+      ok: candles.length > 0,
+      symbol: def.id,
+      tf,
+      source: 'Yahoo Live',
+      candles: candles.slice(-120),
+    });
+  } catch {
+    res.json({ ok: false, candles: [], source: 'fallback' });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+// Groww Live Feed proxy (serves direct Groww 14-symbol quotes + cached universe ticks)
+app.get('/api/live/groww', async (_req: Request, res: Response) => {
+  try {
+    const groww = await getAll14GrowwQuotes(false);
+    const ticks: Record<string, NormalizedTick> = {};
+    for (const [id, entry] of quoteCache.entries()) {
+      ticks[id] = entry.tick;
+    }
+    for (const [id, q] of Object.entries(groww.quotes)) {
+      ticks[id] = { ltp: q.ltp, prev: q.prev, chg: q.chg, pct: q.pct, t: q.t };
+      quoteCache.set(id, { tick: ticks[id], fetchedAt: Date.now() });
+    }
+    res.json({
+      ok: Object.keys(ticks).length > 0,
+      source: groww.source,
+      updated_at: new Date().toISOString(),
+      count: Object.keys(ticks).length,
+      ticks,
+    });
+  } catch {
+    const ticks: Record<string, NormalizedTick> = {};
+    for (const [id, entry] of quoteCache.entries()) ticks[id] = entry.tick;
+    res.json({
+      ok: Object.keys(ticks).length > 0,
+      source: 'Yahoo Alternate (Fallback)',
+      updated_at: new Date().toISOString(),
+      count: Object.keys(ticks).length,
+      ticks,
+    });
+  }
+});
+
+// --- Server-Side AI Trade Advisor Routes (@google/genai Interactions API) ---
+app.get('/api/ai/telemetry', (_req: Request, res: Response) => {
+  res.json(getAiTelemetry());
+});
+
+app.post('/api/ai/trade-plan', async (req: Request, res: Response) => {
+  try {
+    const body = req.body as Partial<TradePlanRequest>;
+    if (!body?.symbol || !Number.isFinite(Number(body.spot))) {
+      res.status(400).json({ error: 'symbol and valid spot price are required.' });
+      return;
+    }
+    const plan = await generateTradePlan({
+      symbol: String(body.symbol).toUpperCase(),
+      spot: Number(body.spot),
+      dayChgPct: Number(body.dayChgPct || 0),
+      pcr: Number(body.pcr || 1),
+      maxPain: Number(body.maxPain || body.spot),
+      expiry: String(body.expiry || 'NEXT'),
+      dte: Number(body.dte ?? 5),
+      bias: String(body.bias || 'NEUTRAL'),
+      score: Number(body.score || 0),
+      confidence: Number(body.confidence || 50),
+      rsi14: body.rsi14 == null ? null : Number(body.rsi14),
+      ema9: body.ema9 == null ? null : Number(body.ema9),
+      ema21: body.ema21 == null ? null : Number(body.ema21),
+      oiFlow: String(body.oiFlow || 'Balanced'),
+      nearestS1: body.nearestS1 == null ? null : Number(body.nearestS1),
+      nearestR1: body.nearestR1 == null ? null : Number(body.nearestR1),
+      suggestedContract: body.suggestedContract ? String(body.suggestedContract) : null,
+      suggestedLtp: body.suggestedLtp == null ? null : Number(body.suggestedLtp),
+      suggestedDelta: body.suggestedDelta == null ? null : Number(body.suggestedDelta),
+      slPct: Number(body.slPct || 18),
+      targetPct: Number(body.targetPct || 32),
+      fastPathReason: body.fastPathReason ? String(body.fastPathReason) : null,
+    });
+    res.json({ ok: true, plan, telemetry: getAiTelemetry() });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'AI trade plan failed';
+    res.status(502).json({ ok: false, error: msg, telemetry: getAiTelemetry() });
+  }
+});
+
+app.post('/api/ai/market-scan', async (req: Request, res: Response) => {
+  try {
+    const items = Array.isArray(req.body?.items) ? (req.body.items as MarketScanItemInput[]).slice(0, 16) : [];
+    if (!items.length) {
+      res.status(400).json({ error: 'items array is required.' });
+      return;
+    }
+    const result = await generateMarketScan(items);
+    res.json({ ok: true, result, telemetry: getAiTelemetry() });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'AI market scan failed';
+    res.status(502).json({ ok: false, error: msg, telemetry: getAiTelemetry() });
+  }
+});
+
+// --- Server-Side Bracket Safety Net ---
+app.post('/api/paper/sync', (req: Request, res: Response) => {
+  const positions = Array.isArray(req.body?.positions)
+    ? (req.body.positions as TrackedPosition[])
+    : [];
+  const synced = syncTrackedPositions(positions);
+  res.json(synced);
+});
+
+app.get('/api/paper/status', (_req: Request, res: Response) => {
+  res.json(getSafetyNetStatus());
+});
+
+// --- Live Rate-Limited News & Economic Calendar ---
+app.get('/api/news', async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  try {
+    const payload = await getLiveNews(force);
+    res.json(payload);
+  } catch {
+    res.status(502).json({ ok: false, items: [], sourceLabel: 'Unavailable' });
+  }
+});
+
+app.get('/api/calendar', async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  try {
+    const payload = await getLiveCalendar(force);
+    res.json(payload);
+  } catch {
+    res.status(502).json({ ok: false, events: [], policyUpdates: [], sourceLabel: 'Unavailable' });
+  }
+});
+
+// --- Unified Background Running Services Status (for compact LED indicators) ---
+app.get('/api/services/status', (_req: Request, res: Response) => {
+  const totalSymbols = Object.keys(yahooSymbolMap).length;
+  const liveSymbols = getUniverseLiveCount();
+  const groww = getTickPollerStatus();
+  const news = getNewsCalendarStatus();
+  const brackets = getSafetyNetStatus();
+  const ai = getAiTelemetry();
+  const market = getIstMarketState();
+  const totalAiRpm = ai.models.reduce((acc, m) => acc + (m.rpm || 0), 0);
+  const maxCooldown = ai.models.reduce((acc, m) => Math.max(acc, m.cooldownSec || 0), 0);
+
+  res.json({
+    ok: true,
+    checkedAt: new Date().toISOString(),
+    market,
+    services: {
+      quotes: {
+        label: 'Quotes (561)',
+        status: universeMeta.sweeping ? 'syncing' : liveSymbols >= totalSymbols * 0.9 ? 'live' : liveSymbols > 0 ? 'degraded' : 'idle',
+        detail: `${liveSymbols}/${totalSymbols} live · ${universeMeta.asof || datasetMeta.asof || 'EOD'}`,
+        lastAt: universeMeta.updatedAt || null,
+        intervalSec: Math.round(UNIVERSE_POLL_MS / 1000),
+      },
+      groww: {
+        label: 'Groww F&O / MCX',
+        status: groww.polling ? 'syncing' : !market.anyOpen ? 'standby' : groww.tickCount > 0 ? 'live' : 'idle',
+        detail: `${groww.tickCount} ticks · ${groww.trackedSymbols.length} tracked${!market.anyOpen ? ' (eco backoff)' : ''}`,
+        lastAt: groww.lastTickAt,
+        intervalSec: groww.intervalSec,
+      },
+      news: {
+        label: 'News & Calendar',
+        status: news.refreshing ? 'syncing' : news.newsCount > 0 ? 'live' : 'idle',
+        detail: `${news.newsCount} headlines · ${news.eventCount} events`,
+        lastAt: news.lastNewsAt || news.lastCalAt,
+        intervalSec: news.newsTtlSec,
+        cacheAgeSec: news.newsCacheAgeSec,
+      },
+      brackets: {
+        label: 'Bracket Safety Net',
+        status: brackets.pendingTriggersCount > 0 ? 'syncing' : brackets.trackedCount > 0 ? 'live' : 'standby',
+        detail: `${brackets.trackedCount} open tracked · ${brackets.totalChecks} checks`,
+        lastAt: brackets.lastCheckAt,
+        intervalSec: 5,
+      },
+      ai: {
+        label: 'AI Token Guard',
+        status: maxCooldown > 0 ? 'cooldown' : ai.configured ? 'live' : 'standby',
+        detail: ai.configured
+          ? `${totalAiRpm} RPM · ${ai.cacheHits + ai.dedupeHits + ai.fastPathSkips} saved`
+          : 'Deterministic mode (0 tokens)',
+        lastAt: null,
+        intervalSec: 60,
+        cacheHits: ai.cacheHits,
+        dedupeHits: ai.dedupeHits,
+        fastPathSkips: ai.fastPathSkips,
+        cooldownSec: maxCooldown,
+      },
+    },
+  });
+});
+
+startBracketSafetyLoop((symbol: string) => {
+  const key = symbol.toUpperCase();
+  return quoteCache.get(key)?.tick?.ltp ?? null;
+});
+startAlternateTickPoller(15_000);
+startNewsCalendarPoller();
+
+async function start() {
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[TradeDesk] Server running on http://localhost:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
+  });
+}
+
+start().catch((err) => {
+  console.error('[TradeDesk] Fatal startup error:', err);
+  process.exit(1);
+});
