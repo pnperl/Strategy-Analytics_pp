@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Maximize2, Minimize2 } from 'lucide-react';
+import { Download, Maximize2, Minimize2 } from 'lucide-react';
 import {
   type Candle,
   type FnoSymbolSpec,
@@ -15,6 +15,7 @@ import {
   generateSyntheticCandles,
   toHeikinAshi,
 } from '../../lib/fnoCore';
+import { exportCanvasPng, exportCsv } from '../../lib/exportUtils';
 
 interface MultiTfChartPanelProps {
   spec: FnoSymbolSpec;
@@ -443,6 +444,35 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
                 Back to Spot
               </button>
             )}
+            <button
+              type="button"
+              disabled={!bars.length}
+              onClick={() => {
+                if (!canvasRef.current) return;
+                const tag = activeOptionLeg ? activeOptionLeg.contractSymbol : spec.id;
+                exportCanvasPng(canvasRef.current, `${tag}_${tf}.png`);
+              }}
+              title="Export chart as PNG image"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#2a3b5c] bg-slate-100 dark:bg-[#131c2e] hover:bg-slate-200 dark:hover:bg-[#1c2840] text-slate-700 dark:text-slate-200 font-semibold cursor-pointer disabled:opacity-40 transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">PNG</span>
+            </button>
+            <button
+              type="button"
+              disabled={!bars.length}
+              onClick={() => {
+                const tag = activeOptionLeg ? activeOptionLeg.contractSymbol : spec.id;
+                exportCsv(`${tag}_${tf}_candles.csv`, [
+                  ['TimestampISO', 'Open', 'High', 'Low', 'Close', 'Volume'],
+                  ...bars.map((b) => [new Date(b.t).toISOString(), b.o, b.h, b.l, b.c, b.v]),
+                ]);
+              }}
+              title="Export candle data as CSV"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#2a3b5c] bg-slate-100 dark:bg-[#131c2e] hover:bg-slate-200 dark:hover:bg-[#1c2840] text-slate-700 dark:text-slate-200 font-semibold cursor-pointer disabled:opacity-40 transition"
+            >
+              <span className="hidden sm:inline">CSV</span>
+            </button>
             <button
               type="button"
               onClick={() => setIsFullscreen((v) => !v)}

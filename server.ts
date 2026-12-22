@@ -733,7 +733,7 @@ const FNO_YAHOO_DEFS: Array<{
   { id: 'MCX_SILVER', yahoo: 'SI=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 32.1507 },
   { id: 'MCX_SILVERM', yahoo: 'SI=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 32.1507 },
   { id: 'MCX_COPPER', yahoo: 'HG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 2.20462 },
-  { id: 'MCX_ZINC', yahoo: 'HG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 0.725 },
+  { id: 'MCX_ZINC', yahoo: '', tdId: '', marketGroup: 'MCX' },
 ];
 
 const fnoQuoteCache = new Map<string, { tick: NormalizedTick; fetchedAt: number }>();
@@ -1399,6 +1399,177 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
         cooldownSec: maxCooldown,
       },
     },
+  });
+});
+
+// ---------- Live GIFT NIFTY feed (NSE IX) ----------
+interface GiftNiftyQuote {
+  ok: true;
+  synthetic: false;
+  symbol: string;
+  name: string;
+  ltp: number;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  prevClose: number | null;
+  change: number | null;
+  changePct: number | null;
+  volume: number | null;
+  source: string;
+  ts: number;
+  updatedAt: string;
+}
+
+let giftNiftyCache: { data: GiftNiftyQuote; fetchedAt: number } | null = null;
+const GIFT_NIFTY_TTL_MS = 15_000;
+
+async function fetchGiftNiftyFromTradingView(): Promise<GiftNiftyQuote | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const resp = await fetch('https://scanner.tradingview.com/global/scan', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        symbols: { tickers: ['NSEIX:NIFTY1!'], query: { types: [] } },
+        columns: ['name', 'description', 'close', 'open', 'high', 'low', 'change', 'change_abs', 'volume'],
+      }),
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { data?: Array<{ s?: string; d?: Array<number | string | null> }> };
+    const row = json?.data?.[0]?.d;
+    if (!row) return null;
+    const ltp = Number(row[2]);
+    if (!Number.isFinite(ltp) || ltp <= 0) return null;
+    const open = Number.isFinite(Number(row[3])) ? Number(row[3]) : null;
+    const high = Number.isFinite(Number(row[4])) ? Number(row[4]) : null;
+    const low = Number.isFinite(Number(row[5])) ? Number(row[5]) : null;
+    const changePct = Number.isFinite(Number(row[6])) ? Number(row[6]) : null;
+    const change = Number.isFinite(Number(row[7])) ? Number(row[7]) : null;
+    const volume = Number.isFinite(Number(row[8])) ? Number(row[8]) : null;
+    const prevClose = change !== null ? Number((ltp - change).toFixed(2)) : null;
+    const now = Date.now();
+    return {
+      ok: true,
+      synthetic: false,
+      symbol: 'GIFTNIFTY',
+      name: 'GIFT NIFTY',
+      ltp,
+      open,
+      high,
+      low,
+      prevClose,
+      change,
+      changePct,
+      volume,
+      source: 'TradingView (NSEIX:NIFTY1!)',
+      ts: now,
+      updatedAt: new Date(now).toISOString(),
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchGiftNiftyFromGroww(): Promise<GiftNiftyQuote | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const resp = await fetch('https://groww.in/indices/global-indices', {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+        'Cache-Control': 'no-cache',
+      },
+    });
+    if (!resp.ok) return null;
+    const html = await resp.text();
+    const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+    if (!m) return null;
+    const parsed = JSON.parse(m[1]);
+    const list: Array<Record<string, unknown>> = [];
+    const walk = (node: unknown) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item);
+        return;
+      }
+      const obj = node as Record<string, unknown>;
+      if (typeof obj.name === 'string' && /GIFT\s*NIFTY/i.test(obj.name) && (obj.value !== undefined || obj.ltp !== undefined)) {
+        list.push(obj);
+      }
+      for (const v of Object.values(obj)) walk(v);
+    };
+    walk(parsed);
+    const hit = list[0];
+    if (!hit) return null;
+    const ltp = Number(hit.value ?? hit.ltp);
+    if (!Number.isFinite(ltp) || ltp <= 0) return null;
+    const open = Number.isFinite(Number(hit.open)) ? Number(hit.open) : null;
+    const high = Number.isFinite(Number(hit.high)) ? Number(hit.high) : null;
+    const low = Number.isFinite(Number(hit.low)) ? Number(hit.low) : null;
+    const prevClose = Number.isFinite(Number(hit.close)) ? Number(hit.close) : null;
+    const change = Number.isFinite(Number(hit.dayChange)) ? Number(hit.dayChange) : (prevClose !== null ? Number((ltp - prevClose).toFixed(2)) : null);
+    const changePct = Number.isFinite(Number(hit.dayChangePerc)) ? Number(hit.dayChangePerc) : null;
+    const now = Date.now();
+    return {
+      ok: true,
+      synthetic: false,
+      symbol: 'GIFTNIFTY',
+      name: 'GIFT NIFTY',
+      ltp,
+      open,
+      high,
+      low,
+      prevClose,
+      change,
+      changePct,
+      volume: null,
+      source: 'Groww Global Indices',
+      ts: now,
+      updatedAt: new Date(now).toISOString(),
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+app.get('/api/gift-nifty', async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.forceFresh === '1';
+  const now = Date.now();
+  if (!force && giftNiftyCache && now - giftNiftyCache.fetchedAt < GIFT_NIFTY_TTL_MS) {
+    res.json(giftNiftyCache.data);
+    return;
+  }
+  const tv = await fetchGiftNiftyFromTradingView();
+  if (tv) {
+    giftNiftyCache = { data: tv, fetchedAt: now };
+    res.json(tv);
+    return;
+  }
+  const gw = await fetchGiftNiftyFromGroww();
+  if (gw) {
+    giftNiftyCache = { data: gw, fetchedAt: now };
+    res.json(gw);
+    return;
+  }
+  res.status(503).json({
+    ok: false,
+    synthetic: false,
+    symbol: 'GIFTNIFTY',
+    reason: 'Live GIFT NIFTY feed unavailable from TradingView and Groww.',
+    updatedAt: new Date(now).toISOString(),
   });
 });
 

@@ -702,17 +702,59 @@ export function bsGreeks(
   return { price, delta, gamma, theta, vega };
 }
 
+// Black-76 pricing & Greeks for MCX options on futures (discounted futures forward model)
+export function black76Greeks(
+  type: OptionType,
+  futuresPrice: number,
+  strike: number,
+  timeYears: number,
+  iv: number,
+  rate = 0.068
+): BsGreeks {
+  const F = Math.max(futuresPrice, 1e-6);
+  const K = Math.max(strike, 1e-6);
+  const T = Math.max(timeYears, 1 / 3650);
+  const sigma = Math.max(iv, 0.03);
+  const sqrtT = Math.sqrt(T);
+  const disc = Math.exp(-rate * T);
+  const d1 = (Math.log(F / K) + 0.5 * sigma * sigma * T) / (sigma * sqrtT);
+  const d2 = d1 - sigma * sqrtT;
+  const nd1 = normPDF(d1);
+
+  if (type === 'CE') {
+    const Nd1 = normCDF(d1);
+    const Nd2 = normCDF(d2);
+    const price = Math.max(0.05, disc * (F * Nd1 - K * Nd2));
+    const delta = disc * Nd1;
+    const gamma = (disc * nd1) / (F * sigma * sqrtT);
+    const theta = (-(F * disc * nd1 * sigma) / (2 * sqrtT) + rate * F * disc * Nd1 - rate * K * disc * Nd2) / 365;
+    const vega = (disc * F * nd1 * sqrtT) / 100;
+    return { price, delta, gamma, theta, vega };
+  }
+  const Nmd1 = normCDF(-d1);
+  const Nmd2 = normCDF(-d2);
+  const price = Math.max(0.05, disc * (K * Nmd2 - F * Nmd1));
+  const delta = disc * (normCDF(d1) - 1);
+  const gamma = (disc * nd1) / (F * sigma * sqrtT);
+  const theta = (-(F * disc * nd1 * sigma) / (2 * sqrtT) - rate * F * disc * Nmd1 + rate * K * disc * Nmd2) / 365;
+  const vega = (disc * F * nd1 * sqrtT) / 100;
+  return { price, delta, gamma, theta, vega };
+}
+
 export function solveImpliedVol(
   type: OptionType,
   marketPrice: number,
   spot: number,
   strike: number,
   timeYears: number,
-  rate = 0.068
+  rate = 0.068,
+  useBlack76 = false
 ): number {
   let sigma = 0.2;
   for (let i = 0; i < 20; i++) {
-    const g = bsGreeks(type, spot, strike, timeYears, sigma, rate);
+    const g = useBlack76
+      ? black76Greeks(type, spot, strike, timeYears, sigma, rate)
+      : bsGreeks(type, spot, strike, timeYears, sigma, rate);
     const diff = g.price - marketPrice;
     if (Math.abs(diff) < 0.02) break;
     const vegaRaw = g.vega * 100;
@@ -840,8 +882,14 @@ export function buildOptionChain(
     const ivCe = spec.defaultIv * smile * (0.96 + r1 * 0.08);
     const ivPe = spec.defaultIv * (smile + 0.015) * (0.96 + r2 * 0.08);
 
-    const gCe = bsGreeks('CE', safeSpot, strike, timeYears, ivCe);
-    const gPe = bsGreeks('PE', safeSpot, strike, timeYears, ivPe);
+    const gCe =
+      spec.marketGroup === 'MCX'
+        ? black76Greeks('CE', safeSpot, strike, timeYears, ivCe)
+        : bsGreeks('CE', safeSpot, strike, timeYears, ivCe);
+    const gPe =
+      spec.marketGroup === 'MCX'
+        ? black76Greeks('PE', safeSpot, strike, timeYears, ivPe)
+        : bsGreeks('PE', safeSpot, strike, timeYears, ivPe);
 
     const ceLtp = Math.max(spec.tickSize, Number((gCe.price * (0.985 + r1 * 0.03)).toFixed(2)));
     const peLtp = Math.max(spec.tickSize, Number((gPe.price * (0.985 + r2 * 0.03)).toFixed(2)));
@@ -1357,44 +1405,74 @@ export function detectOiAnomalies(
 }
 
 // ============================================================ Realistic Indian F&O / MCX Charges
+// Delegates to the single canonical dated rate table loaded by /engine/charge-rates.js.
+export interface ChargeRateSource {
+  label: string;
+  effectiveFrom: string;
+  url: string;
+  note: string;
+}
+
 export interface TradeChargeBreakdown {
   brokerage: number;
+  stt: number;
+  ctt: number;
   sttOrCtt: number;
   exchangeTxn: number;
   sebi: number;
   stampDuty: number;
   gst: number;
   total: number;
+  effectiveFrom: string;
+  scheduleLabel: string;
+  asOfDate: string;
+  exchangeCode: string;
+  sources: ChargeRateSource[];
+}
+
+export interface ChargeOptions {
+  tradeDate?: string | number | Date;
+  exchange?: 'NSE' | 'BSE' | 'MCX';
+  isExercise?: boolean;
+  intrinsicValue?: number;
+  isAgri?: boolean;
+  brokerageFlat?: number;
+  deliveryFree?: boolean;
+}
+
+interface ChargeRateTableApi {
+  AS_OF_DATE: string;
+  SOURCES: ChargeRateSource[];
+  getSchedule: (tradeDate?: string | number | Date) => { effectiveFrom: string; label: string };
+  computeRoundTripCharges: (
+    segment: string,
+    buyTurnover: number,
+    sellTurnover: number,
+    isOption: boolean,
+    opts?: ChargeOptions
+  ) => TradeChargeBreakdown;
+}
+
+export function getChargeRateTableMeta(): { asOfDate: string; sources: ChargeRateSource[] } {
+  const api = (globalThis as { TD_CHARGE_RATES?: ChargeRateTableApi }).TD_CHARGE_RATES;
+  if (!api) {
+    throw new Error('TD_CHARGE_RATES is not loaded. Include /engine/charge-rates.js before calling estimateIndianCharges.');
+  }
+  return { asOfDate: api.AS_OF_DATE, sources: api.SOURCES };
 }
 
 export function estimateIndianCharges(
   segment: 'EQUITY' | MarketSegment,
   buyTurnover: number,
   sellTurnover: number,
-  isOption = true
+  isOption = true,
+  opts?: ChargeOptions
 ): TradeChargeBreakdown {
-  const brokerage = segment === 'EQUITY' ? Math.min(40, (buyTurnover + sellTurnover) * 0.0003) : 40; // ₹20 buy + ₹20 sell
-  const sttOrCtt =
-    segment === 'EQUITY'
-      ? (buyTurnover + sellTurnover) * 0.001
-      : segment === 'INDEX'
-      ? sellTurnover * (isOption ? 0.001 : 0.0002)
-      : sellTurnover * (isOption ? 0.0005 : 0.0001);
-  const exchangeRate = segment === 'EQUITY' ? 0.0000325 : segment === 'INDEX' ? (isOption ? 0.00035 : 0.00002) : isOption ? 0.000418 : 0.000021;
-  const exchangeTxn = (buyTurnover + sellTurnover) * exchangeRate;
-  const sebi = (buyTurnover + sellTurnover) * 0.000001;
-  const stampDuty = buyTurnover * (segment === 'EQUITY' ? 0.00015 : 0.00003);
-  const gst = (brokerage + exchangeTxn + sebi) * 0.18;
-  const total = brokerage + sttOrCtt + exchangeTxn + sebi + stampDuty + gst;
-  return {
-    brokerage: Number(brokerage.toFixed(2)),
-    sttOrCtt: Number(sttOrCtt.toFixed(2)),
-    exchangeTxn: Number(exchangeTxn.toFixed(2)),
-    sebi: Number(sebi.toFixed(2)),
-    stampDuty: Number(stampDuty.toFixed(2)),
-    gst: Number(gst.toFixed(2)),
-    total: Number(total.toFixed(2)),
-  };
+  const api = (globalThis as { TD_CHARGE_RATES?: ChargeRateTableApi }).TD_CHARGE_RATES;
+  if (!api) {
+    throw new Error('TD_CHARGE_RATES is not loaded. Include /engine/charge-rates.js before calling estimateIndianCharges.');
+  }
+  return api.computeRoundTripCharges(segment, buyTurnover, sellTurnover, isOption, opts);
 }
 
 // ============================================================ Multi-Factor Direction Scorer & Built-In Guardrails

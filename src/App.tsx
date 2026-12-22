@@ -43,6 +43,20 @@ interface TickerItem {
   live: boolean;
 }
 
+export interface GiftNiftyData {
+  ok: true;
+  ltp: number;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  prevClose: number | null;
+  change: number | null;
+  changePct: number | null;
+  volume: number | null;
+  source: string;
+  updatedAt: string;
+}
+
 const TICKER_DEFS = [
   { id: 'NIFTY50', label: 'NIFTY 50' },
   { id: 'NIFTYBANK', label: 'BANK NIFTY' },
@@ -149,6 +163,7 @@ export default function App() {
 
   const [istTime, setIstTime] = useState('');
   const [tickers, setTickers] = useState<TickerItem[]>([]);
+  const [giftNifty, setGiftNifty] = useState<GiftNiftyData | null>(null);
 
   const [feedModalOpen, setFeedModalOpen] = useState(false);
   const [posModalOpen, setPosModalOpen] = useState(false);
@@ -414,6 +429,30 @@ export default function App() {
     updateClock();
     const t = setInterval(updateClock, 1000);
     return () => clearInterval(t);
+  }, []);
+
+  // Poll live GIFT NIFTY quote every 30s when tab is visible
+  useEffect(() => {
+    let cancelled = false;
+    const loadGift = async () => {
+      if (document.hidden) return;
+      try {
+        const resp = await fetch('/api/gift-nifty', { cache: 'no-store' });
+        if (!resp.ok) return;
+        const d = await resp.json();
+        if (!cancelled && d?.ok && Number.isFinite(Number(d.ltp)) && Number(d.ltp) > 0) {
+          setGiftNifty(d as GiftNiftyData);
+        }
+      } catch {
+        // Keep previous live quote or leave null; never invent a price
+      }
+    };
+    loadGift();
+    const id = setInterval(loadGift, 30_000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
   }, []);
 
   // Poll live feeds once engine is ready
@@ -720,7 +759,27 @@ export default function App() {
 
         {/* Live Market Ticker Strip */}
         <div className="flex items-center overflow-x-auto no-scrollbar gap-5 px-3 sm:px-4 h-8 bg-[#090d15] border-t border-[#1b273e]">
-          {tickers.length === 0 ? (
+          {giftNifty && (
+            <button
+              type="button"
+              onClick={() => handleNav('fnodesk')}
+              title={`GIFT NIFTY · ${giftNifty.source}${giftNifty.open !== null ? ` · O ${giftNifty.open}` : ''}${giftNifty.high !== null ? ` H ${giftNifty.high}` : ''}${giftNifty.low !== null ? ` L ${giftNifty.low}` : ''}${giftNifty.prevClose !== null ? ` Prev ${giftNifty.prevClose}` : ''}`}
+              className="flex items-center gap-2 shrink-0 text-[11px] font-mono-num hover:opacity-80 transition cursor-pointer pr-3 border-r border-[#23314c]"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" aria-hidden="true" />
+              <span className="text-amber-300 font-semibold">GIFT NIFTY</span>
+              <span className="text-slate-100 font-medium">
+                {giftNifty.ltp.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
+              </span>
+              {giftNifty.changePct !== null && (
+                <span className={giftNifty.changePct >= 0 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {giftNifty.changePct >= 0 ? '+' : ''}
+                  {giftNifty.changePct.toFixed(2)}%
+                </span>
+              )}
+            </button>
+          )}
+          {tickers.length === 0 && !giftNifty ? (
             <span className="text-[11px] text-slate-500 font-mono-num">Loading market ticker...</span>
           ) : (
             tickers.map((t) => {
@@ -1002,6 +1061,7 @@ export default function App() {
             <FnoHubView
               defaultSymbol={activeArg}
               liveFeedEnabled={feedMode !== 'sample' && feedMode !== 'eod'}
+              giftNifty={giftNifty}
               onNavigatePaper={() => handleNav('paper')}
             />
           )}

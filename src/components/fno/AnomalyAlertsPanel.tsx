@@ -1,5 +1,5 @@
 import React from 'react';
-import { Bell, Trash2, Volume2 } from 'lucide-react';
+import { Bell, Download, Trash2, Volume2 } from 'lucide-react';
 import {
   type AnomalySensitivity,
   type OiAnomalyEvent,
@@ -11,6 +11,7 @@ import {
   requestDesktopNotificationPermission,
   triggerAlert,
 } from '../../lib/soundAlerts';
+import { exportCsv, exportJson } from '../../lib/exportUtils';
 
 interface AnomalyAlertsPanelProps {
   anomalies: OiAnomalyEvent[];
@@ -73,6 +74,27 @@ export const AnomalyAlertsPanel: React.FC<AnomalyAlertsPanelProps> = ({
               className="h-8 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
             >
               Scan Chain
+            </button>
+            <button
+              type="button"
+              disabled={!anomalies.length}
+              onClick={() =>
+                exportCsv(`oi_anomalies_${new Date().toISOString().slice(0, 10)}.csv`, [
+                  ['Timestamp', 'Symbol', 'Strike', 'Type', 'Category', 'OIChange', 'OIChangePct', 'PriceChgPct', 'VelocityScore', 'Message'],
+                  ...anomalies.map((e) => [e.ts, e.symbol, e.strike, e.optionType, e.category, e.oiChange, e.oiChangePct, e.priceChgPct, e.velocityScore, e.message]),
+                ])
+              }
+              className="h-8 px-2.5 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-xs text-slate-600 dark:text-slate-300 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> CSV
+            </button>
+            <button
+              type="button"
+              disabled={!anomalies.length}
+              onClick={() => exportJson(`oi_anomalies_${new Date().toISOString().slice(0, 10)}.json`, anomalies)}
+              className="h-8 px-2.5 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-xs text-slate-600 dark:text-slate-300 disabled:opacity-40 cursor-pointer"
+            >
+              JSON
             </button>
             <button
               type="button"

@@ -116,6 +116,18 @@
     return rows.map((r) => r.map((c) => { const s = c === null || c === undefined ? '' : String(c); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
   };
   U.csv = function (name, rows) { U.download(name, '\ufeff' + U.csvStringify(rows), 'text/csv;charset=utf-8'); };
+  U.json = function (name, data) { U.download(name.endsWith('.json') ? name : name + '.json', JSON.stringify(data, null, 2), 'application/json;charset=utf-8'); };
+  U.canvasPng = function (canvas, name) {
+    if (!canvas || typeof canvas.toBlob !== 'function') return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = name.endsWith('.png') ? name : name + '.png';
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 150);
+    }, 'image/png');
+  };
 
   // ---------- XLSX (minimal writer/reader, no external library) -------------------------------
   const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
@@ -1502,25 +1514,67 @@
   const I = TD.ind, P = TD.patterns, U = TD.util, D = TD.data, SG = TD.signals;
   const B = (TD.bt = {});
 
-  // Typical discount-broker NSE charges (% of turnover unless stated). Editable in the app.
+  // Canonical dated statutory & brokerage charge table (shared with src/lib/fnoCore.ts via public/engine/charge-rates.js).
+  const _CR = (typeof globalThis !== 'undefined' && globalThis.TD_CHARGE_RATES) || (typeof window !== 'undefined' && window.TD_CHARGE_RATES) || null;
+  const _curSched = _CR ? _CR.getSchedule() : null;
+  B.CHARGE_RATES = _CR;
   B.COSTS = {
-    brokerageFlat: 20, brokeragePct: 0.03, deliveryFree: true,
-    sttDelivery: 0.1, sttIntradaySell: 0.025, sttFuturesSell: 0.02, sttOptionsSell: 0.1,
-    exchangeEq: 0.00297, exchangeFut: 0.00173, exchangeOpt: 0.03503,
-    sebi: 0.0001, stampDeliveryBuy: 0.015, stampIntradayBuy: 0.003, stampFutBuy: 0.002, stampOptBuy: 0.003, gst: 18,
+    brokerageFlat: _curSched ? _curSched.brokerageFlat : 20,
+    brokeragePct: _curSched ? _curSched.brokeragePct * 100 : 0.03,
+    deliveryFree: true,
+    sttDelivery: _curSched ? _curSched.stt.equityDeliverySell * 100 : 0.1,
+    sttIntradaySell: _curSched ? _curSched.stt.equityIntradaySell * 100 : 0.025,
+    sttFuturesSell: _curSched ? _curSched.stt.futuresSell * 100 : 0.05,
+    sttOptionsSell: _curSched ? _curSched.stt.optionsSell * 100 : 0.15,
+    sttOptionsExercise: _curSched ? _curSched.stt.optionsExercise * 100 : 0.15,
+    cttMcxFuturesSell: _curSched ? _curSched.ctt.mcxFuturesSell * 100 : 0.01,
+    cttMcxOptionsSell: _curSched ? _curSched.ctt.mcxOptionsSell * 100 : 0.05,
+    exchangeEq: _curSched ? _curSched.exchange.NSE.equityDelivery * 100 : 0.00297,
+    exchangeFut: _curSched ? _curSched.exchange.NSE.futures * 100 : 0.00173,
+    exchangeOpt: _curSched ? _curSched.exchange.NSE.options * 100 : 0.03503,
+    sebi: _curSched ? _curSched.sebi * 100 : 0.0001,
+    stampDeliveryBuy: _curSched ? _curSched.stampBuy.equityDelivery * 100 : 0.015,
+    stampIntradayBuy: _curSched ? _curSched.stampBuy.equityIntraday * 100 : 0.003,
+    stampFutBuy: _curSched ? _curSched.stampBuy.futures * 100 : 0.002,
+    stampOptBuy: _curSched ? _curSched.stampBuy.options * 100 : 0.003,
+    gst: _curSched ? _curSched.gst * 100 : 18,
     slippagePct: 0.05
   };
-  B.charges = function (px, qty, side, product, C) {
-    C = C || B.COSTS;
+  B.charges = function (px, qty, side, product, C, meta) {
+    meta = meta || {};
     const t = px * qty;
-    let bro = Math.min(C.brokerageFlat, t * C.brokeragePct / 100);
-    if (product === 'delivery' && C.deliveryFree) bro = 0;
-    const stt = product === 'delivery' ? t * C.sttDelivery / 100 : product === 'intraday' ? (side === 'S' ? t * C.sttIntradaySell / 100 : 0) : product === 'futures' ? (side === 'S' ? t * C.sttFuturesSell / 100 : 0) : (side === 'S' ? t * C.sttOptionsSell / 100 : 0);
-    const exch = t * (product === 'futures' ? C.exchangeFut : product === 'options' ? C.exchangeOpt : C.exchangeEq) / 100;
-    const sebi = t * C.sebi / 100;
-    const stamp = side === 'B' ? t * (product === 'delivery' ? C.stampDeliveryBuy : product === 'futures' ? C.stampFutBuy : product === 'options' ? C.stampOptBuy : C.stampIntradayBuy) / 100 : 0;
-    const gst = (bro + exch + sebi) * C.gst / 100;
-    return { total: bro + stt + exch + sebi + stamp + gst, brokerage: bro, stt, exchange: exch, sebi, stamp, gst };
+    const CR = B.CHARGE_RATES || (typeof globalThis !== 'undefined' && globalThis.TD_CHARGE_RATES) || null;
+    if (CR && typeof CR.computeLegCharges === 'function') {
+      const hasCustom = C && C !== B.COSTS;
+      const opts = {
+        tradeDate: meta.tradeDate,
+        exchange: meta.exchange,
+        isOption: product === 'options' || meta.isOption,
+        isExercise: meta.isExercise,
+        intrinsicValue: meta.intrinsicValue,
+        isAgri: meta.isAgri,
+        deliveryFree: hasCustom && C.deliveryFree !== undefined ? C.deliveryFree : B.COSTS.deliveryFree,
+      };
+      if (hasCustom) {
+        if (C.brokerageFlat !== undefined && C.brokerageFlat !== B.COSTS.brokerageFlat) opts.brokerageFlat = C.brokerageFlat;
+        if (C.brokeragePct !== undefined && C.brokeragePct !== B.COSTS.brokeragePct) opts.brokeragePct = C.brokeragePct;
+        if (product === 'delivery' && C.sttDelivery !== undefined && C.sttDelivery !== B.COSTS.sttDelivery) opts.sttPct = C.sttDelivery;
+        else if (product === 'intraday' && C.sttIntradaySell !== undefined && C.sttIntradaySell !== B.COSTS.sttIntradaySell) opts.sttPct = C.sttIntradaySell;
+        else if (product === 'futures' && C.sttFuturesSell !== undefined && C.sttFuturesSell !== B.COSTS.sttFuturesSell) opts.sttPct = C.sttFuturesSell;
+        else if (product === 'options' && C.sttOptionsSell !== undefined && C.sttOptionsSell !== B.COSTS.sttOptionsSell) opts.sttPct = C.sttOptionsSell;
+        if (product === 'futures' && C.exchangeFut !== undefined && C.exchangeFut !== B.COSTS.exchangeFut) opts.exchangePct = C.exchangeFut;
+        else if (product === 'options' && C.exchangeOpt !== undefined && C.exchangeOpt !== B.COSTS.exchangeOpt) opts.exchangePct = C.exchangeOpt;
+        else if ((product === 'delivery' || product === 'intraday') && C.exchangeEq !== undefined && C.exchangeEq !== B.COSTS.exchangeEq) opts.exchangePct = C.exchangeEq;
+        if (C.sebi !== undefined && C.sebi !== B.COSTS.sebi) opts.sebiPct = C.sebi;
+        if (C.gst !== undefined && C.gst !== B.COSTS.gst) opts.gstPct = C.gst;
+        if (product === 'delivery' && C.stampDeliveryBuy !== undefined && C.stampDeliveryBuy !== B.COSTS.stampDeliveryBuy) opts.stampPct = C.stampDeliveryBuy;
+        else if (product === 'intraday' && C.stampIntradayBuy !== undefined && C.stampIntradayBuy !== B.COSTS.stampIntradayBuy) opts.stampPct = C.stampIntradayBuy;
+        else if (product === 'futures' && C.stampFutBuy !== undefined && C.stampFutBuy !== B.COSTS.stampFutBuy) opts.stampPct = C.stampFutBuy;
+        else if (product === 'options' && C.stampOptBuy !== undefined && C.stampOptBuy !== B.COSTS.stampOptBuy) opts.stampPct = C.stampOptBuy;
+      }
+      return CR.computeLegCharges(t, side, product, opts);
+    }
+    throw new Error('TD_CHARGE_RATES (public/engine/charge-rates.js) is required for B.charges');
   };
 
   // ------------------------------------------------------------------ strategies
@@ -1643,7 +1697,8 @@
       return v !== null && v !== undefined && Number.isFinite(v) ? v : NaN;
     };
     const closePos = (i, px, reason) => {
-      const fill = px * (dir > 0 ? 1 - slip : 1 + slip), ch = B.charges(fill, qty, 'S', product, C).total;
+      const exitSide = dir > 0 ? 'S' : 'B';
+      const fill = px * (dir > 0 ? 1 - slip : 1 + slip), ch = B.charges(fill, qty, exitSide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
       const gross = (dir > 0 ? fill - entry : entry - fill) * qty;
       cash += (dir > 0 ? fill * qty : gross) - ch;           // longs receive the sale proceeds, shorts only the P&L
       charges += ch;
@@ -1685,7 +1740,8 @@
             let q = Math.floor(cash / fill);
             if (opt.qty) q = Math.min(opt.qty, Math.floor(cash / fill));
             if (q > 0) {
-              const ch = B.charges(fill, q, 'B', product, C).total;
+              const entrySide = openDir > 0 ? 'B' : 'S';
+              const ch = B.charges(fill, q, entrySide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
               dir = openDir; entry = fill; qty = q; entryI = i; entryCh = ch; charges += ch;
               if (openDir > 0) cash -= fill * q + ch; else cash -= ch;
               const a = (i > 0 && atrArr[i - 1]) ? atrArr[i - 1] : fill * 0.01;
@@ -2880,6 +2936,11 @@
       const tfBtn = D.TF.map(([k, lbl]) => U.h('button', { class: 'btn sm ct-btn' + (st.tf === k ? ' primary' : ''), disabled: !D.hasTF(st.id, k), onclick: () => { if (D.hasTF(st.id, k)) { st.tf = k; load(false); toolsRender(); schedule(); if (opts.onTF) opts.onTF(k); if (opts.onUpdate) opts.onUpdate(); } } }, lbl));
       const yBtn = (lbl, title, fn) => U.h('button', { class: 'btn sm ct-btn', title, onclick: fn }, lbl);
       const patCountBtn = U.h('button', { class: 'btn sm ct-btn' + (st.maxPatterns > 1 ? ' on' : ''), title: 'Toggle 1 clean pattern vs up to 2 patterns', onclick: () => { st.maxPatterns = st.maxPatterns === 1 ? 2 : 1; toolsRender(); schedule(); } }, st.maxPatterns === 1 ? '1 Pattern' : '2 Patterns');
+      const pngBtn = U.h('button', {
+        class: 'btn sm ct-btn',
+        title: 'Export chart as PNG image',
+        onclick: () => U.canvasPng(cv, (st.id || 'chart') + '_' + (st.tf || '1D') + '.png')
+      }, 'PNG');
       const fsBtn = U.h('button', {
         class: 'btn sm ct-btn ct-fs-btn' + (st.fullscreen ? ' primary' : ''),
         title: st.fullscreen ? 'Exit fullscreen (Esc)' : 'Open chart in fullscreen mode',
@@ -2894,7 +2955,7 @@
             yBtn('Y+', 'Expand Y-axis (taller candles)', () => { st.yScale = Math.max(0.45, (st.yScale || 1.28) / 1.22); schedule(); }),
             yBtn('Reset View', 'Reset X zoom & Y squeeze', resetRange)
           ),
-          U.h('div', { class: 'ct-group', style: { marginLeft: 'auto', paddingRight: '0', borderRight: 'none' } }, fsBtn)
+          U.h('div', { class: 'ct-group', style: { marginLeft: 'auto', paddingRight: '0', borderRight: 'none' } }, pngBtn, fsBtn)
         ),
         U.h('div', { class: 'chart-tools-row' },
           U.h('div', { class: 'ct-group' }, obtn('patterns', 'Patterns'), patCountBtn, obtn('events', 'Breakouts'), obtn('levels', 'S/R'), obtn('zones', 'Zones')),
@@ -4782,7 +4843,12 @@
           U.clear(resultBox);
           drawResult(r, s, resultBox, st.name);
           const rows = [['#', 'Side', 'Entry date', 'Entry', 'Exit date', 'Exit', 'Quantity', 'Bars', 'Exit reason', 'P&L', 'P&L %']].concat(r.trades.map((t, i) => [i + 1, t.dir > 0 ? 'Long' : 'Short', D.barDate(s, t.entryI), t.entry, D.barDate(s, t.exitI), t.exit, t.qty, t.bars, t.reason, t.pnl, t.pct]));
-          resultBox.appendChild(U.h('div', { class: 'row', style: { marginTop: '8px' } }, UI.exportBtn('backtest_trades_' + BT.id, rows), U.h('button', { class: 'btn sm', onclick: () => U.csv('backtest_equity_' + BT.id + '.csv', [['Date', 'Strategy equity', 'Buy & hold value']].concat(Array.from({ length: r.equity.length }, (_, i) => [D.dmy(new Date(s.t[r.from + i])), r.equity[i], s.c[r.from + i] / s.c[r.from] * r.capital]))) }, 'Download equity curve')));
+          resultBox.appendChild(U.h('div', { class: 'row', style: { marginTop: '8px' } },
+            UI.exportBtn('backtest_trades_' + BT.id, rows),
+            U.h('button', { class: 'btn sm', onclick: () => U.csv('backtest_equity_' + BT.id + '.csv', [['Date', 'Strategy equity', 'Buy & hold value']].concat(Array.from({ length: r.equity.length }, (_, i) => [D.dmy(new Date(s.t[r.from + i])), r.equity[i], s.c[r.from + i] / s.c[r.from] * r.capital]))) }, 'Download equity curve'),
+            U.h('button', { class: 'btn sm', onclick: () => U.json('backtest_report_' + BT.id + '.json', { symbol: BT.id, timeframe: BT.tf, strategy: st.name, product: BT.product, totalReturn: r.totalReturn, cagr: r.cagr, buyHold: r.buyHold, maxDD: r.maxDD, sharpe: r.sharpe, sortino: r.sortino, nTrades: r.nTrades, winRate: r.winRate, profitFactor: isFinite(r.profitFactor) ? r.profitFactor : null, expectancy: r.expectancy, charges: r.charges, trades: r.trades }) }, 'Export JSON Report'),
+            U.h('button', { class: 'btn sm', onclick: () => { const eqCv = resultBox.querySelector('canvas.mini'); if (eqCv) U.canvasPng(eqCv, 'backtest_equity_' + BT.id + '.png'); } }, 'Equity PNG')
+          ));
         } catch (e) { U.clear(resultBox).append(UI.note('Backtest failed: ' + e.message, 'red')); }
         runBtn.disabled = false; status.textContent = '';
       } }, 'Run backtest');
@@ -5726,13 +5792,14 @@
 
       const C = B.COSTS;
       view.appendChild(UI.section('hp-costs', 'Costs and backtest assumptions',
-        U.h('p', null, 'Every backtest and the pattern statistics include the charges of a typical Indian discount broker. The defaults are editable on the Backtest page:'),
-        UI.table([{ k: 'c', l: 'Charge' }, { k: 'v', l: 'Default' }], [
+        U.h('p', null, 'Every backtest and pattern statistic uses the shared dated Indian charge schedule (as of ' + (B.CHARGE_RATES ? B.CHARGE_RATES.AS_OF_DATE : '2026-12-21') + '). Older dates automatically use prior statutory schedules; defaults are editable on the Backtest page:'),
+        UI.table([{ k: 'c', l: 'Charge' }, { k: 'v', l: 'Current Default (from 1 Apr 2026)' }], [
           { c: 'Brokerage', v: '₹20 per executed order or 0.03% of turnover, whichever is lower (zero for delivery)' },
-          { c: 'STT', v: 'Delivery 0.1% both sides · intraday 0.025% on the sell side · futures 0.02% on the sell side · options 0.1% on the sell side (premium)' },
-          { c: 'Exchange transaction charges', v: 'Equity 0.00297% · futures 0.00173% · options 0.03503% of turnover' },
-          { c: 'SEBI charges', v: '0.0001% of turnover' },
-          { c: 'Stamp duty (buy side)', v: 'Delivery 0.015% · intraday 0.003% · futures 0.002% · options 0.003%' },
+          { c: 'STT (NSE/BSE Securities)', v: 'Delivery 0.1% both sides · intraday 0.025% sell · futures 0.05% sell · options 0.15% sell premium & 0.15% intrinsic on exercise (Union Budget 2026; prior Oct 2024 rates applied to earlier trade dates)' },
+          { c: 'CTT (MCX Non-Agri Commodities)', v: 'Futures 0.01% sell · options 0.05% sell premium (kept separate from STT)' },
+          { c: 'Exchange transaction charges', v: 'NSE Eq 0.00297% · NSE Fut 0.00173% · NSE Opt 0.03503% · BSE Opt 0.0325% (0.0355% eff. 1 Jan 2027) · MCX Fut 0.0021% · MCX Opt 0.0418%' },
+          { c: 'SEBI charges', v: '0.0001% (₹10 per crore) of turnover' },
+          { c: 'Stamp duty (buy side only)', v: 'Delivery 0.015% · intraday 0.003% · futures 0.002% · options 0.003% (Indian Stamp Act 2019)' },
           { c: 'GST', v: '18% on brokerage, exchange charges and SEBI charges' },
           { c: 'Slippage', v: '0.05% on every fill (entries and exits)' }
         ], { compact: true }),

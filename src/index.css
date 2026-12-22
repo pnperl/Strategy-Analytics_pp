@@ -1375,7 +1375,50 @@
   animation: tdPopIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* ===== Responsive & Tactile Button Enhancements ===== */
+button,
+[role="button"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 90ms ease, background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+button:not(:disabled):active,
+[role="button"]:active {
+  transform: scale(0.97);
+}
+
+button:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
+@media (max-width: 640px) {
+  .td-view .btn,
+  .modal .btn {
+    min-height: 38px;
+    padding: 7px 11px;
+    white-space: normal;
+    text-align: center;
+  }
+  .td-view .btn.sm,
+  .modal .btn.sm {
+    min-height: 34px;
+    padding: 5px 9px;
+  }
+  .td-view .row,
+  .td-view .tabs,
+  .td-view .chart-tools-row {
+    gap: 6px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  button,
+  [role="button"] {
+    transition: none !important;
+  }
   .td-fade-in,
   .td-pop-in,
   .td-pulse-dot,

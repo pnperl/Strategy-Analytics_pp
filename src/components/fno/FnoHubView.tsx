@@ -35,12 +35,23 @@ type FnoTab = 'chain' | 'greeks' | 'oi' | 'charts' | 'anomalies' | 'ai';
 interface FnoHubViewProps {
   defaultSymbol?: string | null;
   liveFeedEnabled: boolean;
+  giftNifty?: {
+    ltp: number;
+    change: number | null;
+    changePct: number | null;
+    source: string;
+    open: number | null;
+    high: number | null;
+    low: number | null;
+    prevClose: number | null;
+  } | null;
   onNavigatePaper: () => void;
 }
 
 export const FnoHubView: React.FC<FnoHubViewProps> = ({
   defaultSymbol,
   liveFeedEnabled,
+  giftNifty,
   onNavigatePaper,
 }) => {
   const {
@@ -559,6 +570,27 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
             <span className="text-slate-600 dark:text-slate-300 font-mono-num">
               Max Pain {chain.maxPainStrike > 0 ? formatStrike(chain.maxPainStrike) : '–'}
             </span>
+            {giftNifty && giftNifty.ltp > 0 && (
+              <>
+                <span aria-hidden="true" className="text-slate-400">·</span>
+                <span
+                  className="font-mono-num text-amber-600 dark:text-amber-300 font-semibold"
+                  title={`${giftNifty.source}${giftNifty.open !== null ? ` · O ${giftNifty.open}` : ''}${giftNifty.high !== null ? ` H ${giftNifty.high}` : ''}${giftNifty.low !== null ? ` L ${giftNifty.low}` : ''}`}
+                >
+                  GIFT {giftNifty.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })}
+                  {giftNifty.changePct !== null && (
+                    <span className={`ml-1 ${giftNifty.changePct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                      ({giftNifty.changePct >= 0 ? '+' : ''}{giftNifty.changePct.toFixed(2)}%)
+                    </span>
+                  )}
+                  {spec.id === 'NIFTY' && spotInfo.ltp > 0 && (
+                    <span className="ml-1 text-[10px] text-slate-500 dark:text-slate-400">
+                      gap {giftNifty.ltp - spotInfo.ltp >= 0 ? '+' : ''}{(giftNifty.ltp - spotInfo.ltp).toFixed(1)}
+                    </span>
+                  )}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="text-[11px] font-mono-num flex items-center gap-2 text-slate-600 dark:text-slate-300">

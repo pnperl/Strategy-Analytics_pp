@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { RefreshCw, Send, Sparkles } from 'lucide-react';
+import { Download, RefreshCw, Send, Sparkles } from 'lucide-react';
 import {
   type DirectionScoreResult,
   type GuardrailEvaluation,
@@ -13,6 +13,7 @@ import {
   selectActiveExpiry,
 } from '../../lib/fnoCore';
 import type { PaperOrderDraft } from '../../context/PaperContext';
+import { exportCsv, exportJson, exportTextReport } from '../../lib/exportUtils';
 
 interface AiTelemetry {
   configured: boolean;
@@ -301,6 +302,39 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
                 {plan.cached ? ' (cached WAIT)' : ''}
               </span>
             </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  const md = [
+                    `# ${chain.symbol} Trade Plan (${plan.action} · ${plan.direction})`,
+                    `- Confidence: ${plan.confidence}%`,
+                    `- Strike: ${plan.suggestedStrike}`,
+                    `- Entry: ₹${formatOptPx(plan.entryPrice)}`,
+                    `- Stop-Loss: ${plan.stopLoss > 0 ? `₹${formatOptPx(plan.stopLoss)}` : '–'}`,
+                    `- Target: ${plan.targetPrice > 0 ? `₹${formatOptPx(plan.targetPrice)}` : '–'}`,
+                    `- R:R: ${plan.riskReward > 0 ? `${plan.riskReward} : 1` : '–'}`,
+                    `- Model: ${plan.modelUsed}`,
+                    '',
+                    '## Rationale',
+                    ...plan.rationale.map((r) => `- ${r}`),
+                    '',
+                    '## Risk Warnings',
+                    ...plan.riskWarnings.map((w) => `- ${w}`),
+                  ].join('\n');
+                  exportTextReport(`${chain.symbol}_trade_plan.md`, md);
+                }}
+                className="h-7 px-2 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> MD
+              </button>
+              <button
+                type="button"
+                onClick={() => exportJson(`${chain.symbol}_trade_plan.json`, { symbol: chain.symbol, expiry: chain.expiry.dateIso, spot: chain.spot, plan })}
+                className="h-7 px-2 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                JSON
+              </button>
             {plan.action !== 'WAIT' && guardrail.suggestedLeg && !aiBlockedReason && (
               <button
                 type="button"
@@ -330,6 +364,7 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
                 <Send className="w-3 h-3" /> Send to Paper Trader
               </button>
             )}
+            </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs font-mono-num">
@@ -377,9 +412,23 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
         <div className="border border-slate-200 dark:border-[#23314c] rounded-lg bg-white dark:bg-[#0f1623] p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-slate-900 dark:text-slate-100">Market Scan Summary</span>
-            <span className="font-mono-num text-[11px] text-slate-500">
-              Fast-path skipped {scan.fastPathSkipped} · Model: {scan.modelUsed}
-            </span>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-mono-num text-[11px] text-slate-500">
+                Fast-path skipped {scan.fastPathSkipped} · Model: {scan.modelUsed}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  exportCsv(`ai_market_scan_${new Date().toISOString().slice(0, 10)}.csv`, [
+                    ['Symbol', 'Action', 'Confidence', 'Strike', 'Reason'],
+                    ...scan.topPicks.map((p) => [p.symbol, p.action, p.confidence, p.strike, p.reason]),
+                  ])
+                }
+                className="h-7 px-2 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> CSV
+              </button>
+            </div>
           </div>
           <p className="text-xs text-slate-600 dark:text-slate-300">{scan.summary}</p>
           <div className="overflow-x-auto border border-slate-200 dark:border-[#23314c] rounded-lg">

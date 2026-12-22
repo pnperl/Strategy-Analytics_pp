@@ -1,9 +1,11 @@
 import React from 'react';
+import { Download } from 'lucide-react';
 import {
   type OptionChainSnapshot,
   formatCompactCount,
   formatStrike,
 } from '../../lib/fnoCore';
+import { exportCsv } from '../../lib/exportUtils';
 
 export const GreeksLabPanel: React.FC<{ chain: OptionChainSnapshot }> = ({ chain }) => {
   const maxGamma = Math.max(0.00001, ...chain.rows.map((r) => r.ce.gamma));
@@ -43,6 +45,25 @@ export const GreeksLabPanel: React.FC<{ chain: OptionChainSnapshot }> = ({ chain
           </div>
           <div className="text-[10px] text-slate-500 mt-0.5">Sensitivity to vol shift</div>
         </div>
+      </div>
+
+      <div className="flex justify-end">
+        <button
+          type="button"
+          disabled={!chain.rows.length}
+          onClick={() =>
+            exportCsv(`${chain.symbol}_greeks_${chain.expiry.dateIso || 'na'}.csv`, [
+              ['Symbol', 'Expiry', 'Strike', 'CE_Delta', 'PE_Delta', 'CE_IV', 'PE_IV', 'CE_Gamma', 'PE_Gamma', 'CE_Theta', 'PE_Theta', 'CE_Vega', 'PE_Vega'],
+              ...chain.rows.map((r) => [
+                chain.symbol, chain.expiry.dateIso, r.strike,
+                r.ce.delta, r.pe.delta, r.ce.iv, r.pe.iv, r.ce.gamma, r.pe.gamma, r.ce.theta, r.pe.theta, r.ce.vega, r.pe.vega,
+              ]),
+            ])
+          }
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+        >
+          <Download className="w-3 h-3" /> Export Greeks CSV
+        </button>
       </div>
 
       <div className="overflow-x-auto border border-slate-200 dark:border-[#23314c] rounded-lg bg-white dark:bg-[#0f1623]">
@@ -177,6 +198,22 @@ export const OiAnalyticsPanel: React.FC<{ chain: OptionChainSnapshot }> = ({ cha
         <span>Long Buildup <strong className="font-mono-num text-blue-600 dark:text-blue-400">{buildupCounts['Long Buildup']}</strong></span>
         <span>Short Covering <strong className="font-mono-num text-amber-600 dark:text-amber-400">{buildupCounts['Short Covering']}</strong></span>
         <span>Long Unwinding <strong className="font-mono-num text-slate-500 dark:text-slate-400">{buildupCounts['Long Unwinding']}</strong></span>
+        <button
+          type="button"
+          disabled={!chain.rows.length}
+          onClick={() =>
+            exportCsv(`${chain.symbol}_oi_analytics_${chain.expiry.dateIso || 'na'}.csv`, [
+              ['Symbol', 'Expiry', 'Strike', 'CE_OI', 'CE_OIChg', 'CE_Buildup', 'PE_OI', 'PE_OIChg', 'PE_Buildup'],
+              ...chain.rows.map((r) => [
+                chain.symbol, chain.expiry.dateIso, r.strike,
+                r.ce.oi, r.ce.oiChg, r.ce.buildup, r.pe.oi, r.pe.oiChg, r.pe.buildup,
+              ]),
+            ])
+          }
+          className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+        >
+          <Download className="w-3 h-3" /> Export OI CSV
+        </button>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

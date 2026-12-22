@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CandlestickChart, ShoppingCart } from 'lucide-react';
+import { CandlestickChart, Download, ShoppingCart } from 'lucide-react';
 import {
   type OptionChainSnapshot,
   type OptionLeg,
@@ -7,6 +7,7 @@ import {
   formatOptPx,
   formatStrike,
 } from '../../lib/fnoCore';
+import { exportCsv, exportJson } from '../../lib/exportUtils';
 
 interface OptionChainPanelProps {
   chain: OptionChainSnapshot;
@@ -80,6 +81,32 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
             <option value={8}>±8 Strikes</option>
             <option value={10}>±10 Strikes</option>
           </select>
+          <button
+            type="button"
+            disabled={!chain.rows.length}
+            onClick={() => {
+              const rows: Array<Array<unknown>> = [
+                ['Symbol', 'Expiry', 'Strike', 'CE_LTP', 'CE_ChgPct', 'CE_Bid', 'CE_Ask', 'CE_OI', 'CE_OIChg', 'CE_Vol', 'CE_IV', 'CE_Delta', 'CE_Gamma', 'CE_Theta', 'CE_Vega', 'PE_LTP', 'PE_ChgPct', 'PE_Bid', 'PE_Ask', 'PE_OI', 'PE_OIChg', 'PE_Vol', 'PE_IV', 'PE_Delta', 'PE_Gamma', 'PE_Theta', 'PE_Vega'],
+                ...chain.rows.map((r) => [
+                  chain.symbol, chain.expiry.dateIso, r.strike,
+                  r.ce.ltp, r.ce.chgPct, r.ce.bid, r.ce.ask, r.ce.oi, r.ce.oiChg, r.ce.volume, r.ce.iv, r.ce.delta, r.ce.gamma, r.ce.theta, r.ce.vega,
+                  r.pe.ltp, r.pe.chgPct, r.pe.bid, r.pe.ask, r.pe.oi, r.pe.oiChg, r.pe.volume, r.pe.iv, r.pe.delta, r.pe.gamma, r.pe.theta, r.pe.vega,
+                ]),
+              ];
+              exportCsv(`${chain.symbol}_option_chain_${chain.expiry.dateIso || 'na'}.csv`, rows);
+            }}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+          >
+            <Download className="w-3 h-3" /> CSV
+          </button>
+          <button
+            type="button"
+            disabled={!chain.rows.length}
+            onClick={() => exportJson(`${chain.symbol}_option_chain_${chain.expiry.dateIso || 'na'}.json`, chain)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+          >
+            JSON
+          </button>
         </div>
       </div>
 

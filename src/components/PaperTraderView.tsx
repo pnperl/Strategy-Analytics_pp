@@ -23,6 +23,7 @@ import {
   evaluateEntryGuardrails,
   formatCompactINR,
   formatOptPx,
+  getChargeRateTableMeta,
   getFnoSpec,
   getMarketSession,
   isQuoteFresh,
@@ -37,6 +38,7 @@ import {
   type PaperOrderType,
   usePaper,
 } from '../context/PaperContext';
+import { exportJson } from '../lib/exportUtils';
 import type { TDSearchResult } from '../types/tradedesk';
 
 function formatTime(iso: string): string {
@@ -215,16 +217,18 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
 
   const parsedQty = Math.max(0, Math.floor(Number(qtyInput) || 0));
   const orderNotional = parsedQty * effectivePrice;
-  const estCharges = useMemo(
+  const estChargeBreakdown = useMemo(
     () =>
       estimateIndianCharges(
         optionMeta.segment || (isOptionOrder ? 'INDEX' : 'EQUITY'),
         orderNotional,
         orderNotional,
         isOptionOrder
-      ).total,
+      ),
     [optionMeta.segment, orderNotional, isOptionOrder]
   );
+  const estCharges = estChargeBreakdown.total;
+  const chargeMeta = useMemo(() => getChargeRateTableMeta(), []);
 
   const handlePickSymbol = (sym: string) => {
     setOrderSymbol(sym);
@@ -757,6 +761,27 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           </button>
           <button
             type="button"
+            disabled={!account.positions.length}
+            onClick={() =>
+              downloadCsv(
+                `tradedesk_positions_${new Date().toISOString().slice(0, 10)}.csv`,
+                ['Symbol', 'Contract', 'Side', 'Qty', 'Entry', 'SL', 'Target', 'Segment', 'OpenedAt'],
+                account.positions.map((p) => [p.symbol, p.contractSymbol || '', p.side, p.qty, p.entryPrice.toFixed(2), p.sl ?? '', p.target ?? '', p.segment, p.openedAt])
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" /> Positions CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => exportJson(`tradedesk_paper_account_${new Date().toISOString().slice(0, 10)}.json`, account)}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" /> Account JSON
+          </button>
+          <button
+            type="button"
             disabled={!account.trades.length}
             onClick={clearTradeLog}
             title="Clears closed trade history while keeping all open positions untouched"
@@ -1102,9 +1127,19 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
-                <span>Notional: {formatCompactINR(orderNotional)}</span>
-                <span>Est. round-trip charges: ₹{estCharges.toFixed(0)}</span>
+              <div className="space-y-1 text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                <div className="flex items-center justify-between">
+                  <span>Notional: {formatCompactINR(orderNotional)}</span>
+                  <span>
+                    Est. charges: ₹{estCharges.toFixed(2)} ({estChargeBreakdown.ctt > 0 ? `CTT ₹${estChargeBreakdown.ctt.toFixed(2)}` : `STT ₹${estChargeBreakdown.stt.toFixed(2)}`})
+                  </span>
+                </div>
+                <div
+                  className="text-[10px] font-sans text-slate-400 dark:text-slate-500"
+                  title={chargeMeta.sources.map((s) => `${s.label} (${s.effectiveFrom})`).join(' · ')}
+                >
+                  Schedule: {estChargeBreakdown.scheduleLabel} · Rates as of {chargeMeta.asOfDate} (Union Budget 2026 / SEBI / BSE / MCX circulars)
+                </div>
               </div>
 
               {orderError && <div className="text-[11px] text-rose-600 dark:text-rose-300">{orderError}</div>}

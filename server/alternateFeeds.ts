@@ -245,13 +245,10 @@ export const SYMBOL_ALLOWLIST: Record<AllowedSymbolId, AllowlistedSymbol> = {
     segment: 'MCX_METAL',
     growwSlug: 'mcx_zinc',
     chartSymbol: 'MCX_ZINC',
-    yahooTicker: 'HG=F',
+    yahooTicker: '', // Groww mcx_zinc serves live real option chain; do not fall back to copper HG=F
     defaultLotSize: 5000,
     strikeStep: 2.5,
     defaultIv: 0.21,
-    usdToInr: true,
-    unitFactor: 0.725,
-    dutyFactor: 1.025,
   },
 };
 
@@ -535,15 +532,71 @@ export function bsGreeks(
   };
 }
 
+export function black76Price(
+  futuresPrice: number,
+  strike: number,
+  tYears: number,
+  sigma: number,
+  type: 'CE' | 'PE',
+  r = RISK_FREE_RATE
+): number {
+  const F = Math.max(futuresPrice, 0.01);
+  const K = Math.max(strike, 0.01);
+  const T = Math.max(tYears, 1 / 3650);
+  const vol = Math.max(sigma, 0.01);
+  const sqrtT = Math.sqrt(T);
+  const disc = Math.exp(-r * T);
+  const d1 = (Math.log(F / K) + 0.5 * vol * vol * T) / (vol * sqrtT);
+  const d2 = d1 - vol * sqrtT;
+  if (type === 'CE') {
+    return Math.max(0.05, disc * (F * normCdf(d1) - K * normCdf(d2)));
+  }
+  return Math.max(0.05, disc * (K * normCdf(-d2) - F * normCdf(-d1)));
+}
+
+export function black76Greeks(
+  futuresPrice: number,
+  strike: number,
+  tYears: number,
+  sigma: number,
+  type: 'CE' | 'PE',
+  r = RISK_FREE_RATE
+): { delta: number; gamma: number; theta: number; vega: number } {
+  const F = Math.max(futuresPrice, 0.01);
+  const K = Math.max(strike, 0.01);
+  const T = Math.max(tYears, 1 / 3650);
+  const vol = Math.max(sigma, 0.02);
+  const sqrtT = Math.sqrt(T);
+  const disc = Math.exp(-r * T);
+  const d1 = (Math.log(F / K) + 0.5 * vol * vol * T) / (vol * sqrtT);
+  const d2 = d1 - vol * sqrtT;
+  const pdf = normPdf(d1);
+  const delta = type === 'CE' ? disc * normCdf(d1) : disc * (normCdf(d1) - 1);
+  const gamma = (disc * pdf) / (F * vol * sqrtT);
+  const vega = (disc * F * pdf * sqrtT) / 100;
+  const thetaAnnual =
+    type === 'CE'
+      ? -(F * disc * pdf * vol) / (2 * sqrtT) + r * F * disc * normCdf(d1) - r * K * disc * normCdf(d2)
+      : -(F * disc * pdf * vol) / (2 * sqrtT) - r * F * disc * normCdf(-d1) + r * K * disc * normCdf(-d2);
+  return {
+    delta: Number(delta.toFixed(4)),
+    gamma: Number(gamma.toFixed(6)),
+    theta: Number((thetaAnnual / 365).toFixed(2)),
+    vega: Number(vega.toFixed(2)),
+  };
+}
+
 export function solveImpliedVolatility(
   marketPrice: number,
   spot: number,
   strike: number,
   tYears: number,
   type: 'CE' | 'PE',
-  fallbackIv: number
+  fallbackIv: number,
+  useBlack76 = false
 ): number {
-  const intrinsic = Math.max(0, type === 'CE' ? spot - strike : strike - spot);
+  const disc = useBlack76 ? Math.exp(-RISK_FREE_RATE * Math.max(tYears, 1 / 3650)) : 1;
+  const intrinsic = Math.max(0, (type === 'CE' ? spot - strike : strike - spot) * disc);
   if (!Number.isFinite(marketPrice) || marketPrice <= intrinsic + 0.05) {
     return Math.max(0.05, Math.min(2.0, fallbackIv));
   }
@@ -551,7 +604,9 @@ export function solveImpliedVolatility(
   let hi = 2.5;
   for (let i = 0; i < 28; i++) {
     const mid = (lo + hi) * 0.5;
-    const p = bsPrice(spot, strike, tYears, mid, type);
+    const p = useBlack76
+      ? black76Price(spot, strike, tYears, mid, type)
+      : bsPrice(spot, strike, tYears, mid, type);
     if (Math.abs(p - marketPrice) < 0.05) return mid;
     if (p > marketPrice) hi = mid;
     else lo = mid;
@@ -1013,8 +1068,8 @@ function buildMcxLeg(
       ? nativeIvPct > 3
         ? nativeIvPct / 100
         : nativeIvPct
-      : solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv);
-  const fallbackG = ltp > 0 ? bsGreeks(spot, strike, tYears, ivDec, type) : { delta: 0, gamma: 0, theta: 0, vega: 0 };
+      : solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv, true);
+  const fallbackG = ltp > 0 ? black76Greeks(spot, strike, tYears, ivDec, type) : { delta: 0, gamma: 0, theta: 0, vega: 0 };
 
   const token = String(item?.token || `${strike}${type}`);
   const contractSymbol = String(item?.growwContractId || `${spec.id}${expiry.replace(/-/g, '')}${strike}${type}`);
@@ -1184,9 +1239,10 @@ function buildSampleChain(
     const strike = Number((atm + i * spec.strikeStep).toFixed(2));
     const smile = spec.defaultIv * (1 + Math.abs(i) * 0.025);
     const makeLeg = (type: 'CE' | 'PE'): OptionLegQuote => {
-      const ltp = Number(bsPrice(spot, strike, tYears, smile, type).toFixed(2));
+      const isMcx = spec.marketGroup === 'MCX';
+      const ltp = Number((isMcx ? black76Price(spot, strike, tYears, smile, type) : bsPrice(spot, strike, tYears, smile, type)).toFixed(2));
       const { bid, ask } = syntheticBidAsk(ltp);
-      const greeks = bsGreeks(spot, strike, tYears, smile, type);
+      const greeks = isMcx ? black76Greeks(spot, strike, tYears, smile, type) : bsGreeks(spot, strike, tYears, smile, type);
       const dist = Math.abs(i);
       const oi = Math.round(Math.max(500, 12000 / (1 + dist * 0.45)) * spec.defaultLotSize);
       const token = `SAMPLE_${spec.id}_${strike}_${type}`;
@@ -1476,13 +1532,18 @@ export async function getCandles(
 
     if (meta && underlyingBars.length) {
       const n = underlyingBars.length;
+      const isMcxOpt = spec.marketGroup === 'MCX';
+      const optPrice = (uPx: number, tVal: number) =>
+        isMcxOpt
+          ? black76Price(uPx, meta!.strike, tVal, meta!.iv, meta!.type)
+          : bsPrice(uPx, meta!.strike, tVal, meta!.iv, meta!.type);
       const optBars: CandleBar[] = underlyingBars.map((b, i) => {
         const elapsedYears = ((n - 1 - i) * intervalMin) / (365 * 24 * 60);
         const tAtBar = Math.max(1 / 3650, meta!.dteYears + elapsedYears);
-        const pO = bsPrice(b.o, meta!.strike, tAtBar, meta!.iv, meta!.type);
-        const pH = bsPrice(meta!.type === 'CE' ? b.h : b.l, meta!.strike, tAtBar, meta!.iv, meta!.type);
-        const pL = bsPrice(meta!.type === 'CE' ? b.l : b.h, meta!.strike, tAtBar, meta!.iv, meta!.type);
-        const pC = bsPrice(b.c, meta!.strike, tAtBar, meta!.iv, meta!.type);
+        const pO = optPrice(b.o, tAtBar);
+        const pH = optPrice(meta!.type === 'CE' ? b.h : b.l, tAtBar);
+        const pL = optPrice(meta!.type === 'CE' ? b.l : b.h, tAtBar);
+        const pC = optPrice(b.c, tAtBar);
         return {
           t: b.t,
           o: Number(Math.max(0.05, pO).toFixed(2)),

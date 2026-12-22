@@ -3,9 +3,11 @@ import vm from 'node:vm';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 
+const chargeRatesPath = new URL('../public/engine/charge-rates.js', import.meta.url);
 const tdCorePath = new URL('../public/engine/td-core.js', import.meta.url);
 const dataPath = new URL('../server/data/td-data.json.gz', import.meta.url);
 
+const chargeRatesSource = fs.readFileSync(chargeRatesPath, 'utf8');
 const tdSource = fs.readFileSync(tdCorePath, 'utf8');
 const tdData = JSON.parse(zlib.gunzipSync(fs.readFileSync(dataPath)).toString('utf8'));
 
@@ -110,6 +112,7 @@ sandbox.globalThis = sandbox;
 sandbox.TD_DATA = tdData;
 
 vm.createContext(sandbox);
+vm.runInContext(chargeRatesSource, sandbox, { filename: 'public/engine/charge-rates.js' });
 vm.runInContext(tdSource, sandbox, { filename: 'public/engine/td-core.js' });
 
 const TD = sandbox.TD;
