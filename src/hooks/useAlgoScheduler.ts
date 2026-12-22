@@ -216,7 +216,9 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
       const feedMode = (() => {
         try {
           const saved = localStorage.getItem('td_live_feed_mode');
-          return saved === 'sample' ? 'sample' : saved === 'yahoo' ? 'yahoo' : 'groww';
+          // Yahoo only provides bulk equity/spot quotes (no option chain, OI, or expiries).
+          // Match FnoHubView: always use live Groww option chains for the F&O/MCX algo unless explicitly in 'sample' mode.
+          return saved === 'sample' ? 'sample' : 'groww';
         } catch {
           return 'groww';
         }
