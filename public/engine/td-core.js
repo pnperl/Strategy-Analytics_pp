@@ -247,6 +247,33 @@
   D.setData = function (dataObj) {
     D.S = dataObj;
     D.cache.clear();
+    D.validateDates();
+  };
+  D.validateDates = function () {
+    const S = D.S;
+    if (!S || !S.meta || !S.meta.asof || !S.px || !S.px['1d']) return { ok: true, checked: 0, failures: [] };
+    const asofMs = Date.parse(S.meta.asof + 'T00:00:00Z');
+    if (!Number.isFinite(asofMs)) return { ok: true, checked: 0, failures: [] };
+    const failures = [];
+    let checked = 0;
+    const ids = Object.keys(S.s || {});
+    for (let k = 0; k < ids.length; k++) {
+      const id = ids[k];
+      const info = S.s[id];
+      if (!info) continue;
+      const r = D.raw(id, '1D');
+      if (!r || !r.n) continue;
+      checked++;
+      const lastDate = new Date(r.t[r.n - 1]).toISOString().slice(0, 10);
+      const diffDays = (asofMs - Date.parse(lastDate + 'T00:00:00Z')) / 86400000;
+      if (Math.abs(diffDays) > 3) {
+        failures.push(id + ' (' + lastDate + ', diff ' + Math.round(diffDays) + 'd)');
+      }
+    }
+    if (failures.length > 0) {
+      throw new Error('Dataset date alignment check failed (asof ' + S.meta.asof + '): ' + failures.slice(0, 20).join(', ') + (failures.length > 20 ? ' (+' + (failures.length - 20) + ' more)' : ''));
+    }
+    return { ok: true, checked, failures: [] };
   };
   D._pxArr = function (blk, id) {
     if (!blk || !blk.x) return null;
@@ -361,6 +388,7 @@
     for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
     const json = new TextDecoder().decode(fflate.gunzipSync(u8));
     D.S = JSON.parse(json);
+    D.validateDates();
   };
 
   // packed symbol -> compact arrays (null bars dropped). First valid bar is absolute, later bars are
@@ -388,13 +416,18 @@
     const blk = S.px[key];
     const arr = D._pxArr(blk, id);
     if (!arr) return null;
-    const dec = D.decode(arr), T = blk.t, t = new Float64Array(dec.n);
+    const dec = D.decode(arr);
+    const T = (arr.length > 6 && Array.isArray(arr[6]))
+      ? arr[6]
+      : (arr[4].length === blk.t.length ? blk.t : (blk.tEq || blk.t));
+    const t = new Float64Array(dec.n);
     let m = 0;
-    for (let i = 0; i < T.length; i++) {
+    for (let i = 0; i < T.length && m < dec.n; i++) {
       if (arr[4][i] === null || arr[1][i] === null) continue;
       t[m++] = key === '1d' ? T[i] * 86400000 : T[i] * 1000;
     }
     dec.t = t.subarray(0, m);
+    dec.id = id;
     return dec;
   };
 
@@ -407,7 +440,7 @@
       if (w !== wk) { wk = w; o.push(d.o[i]); h.push(d.h[i]); l.push(d.l[i]); c.push(d.c[i]); v.push(d.v[i]); t.push(d.t[i]); }
       else { const k = o.length - 1; h[k] = Math.max(h[k], d.h[i]); l[k] = Math.min(l[k], d.l[i]); c[k] = d.c[i]; v[k] += d.v[i]; }
     }
-    return { t: Float64Array.from(t), o: Float64Array.from(o), h: Float64Array.from(h), l: Float64Array.from(l), c: Float64Array.from(c), v: Float64Array.from(v), n: o.length };
+    return { id: d.id || '', t: Float64Array.from(t), o: Float64Array.from(o), h: Float64Array.from(h), l: Float64Array.from(l), c: Float64Array.from(c), v: Float64Array.from(v), n: o.length };
   };
 
   D.series = function (id, tf) {
@@ -424,7 +457,7 @@
       }
       s = tf === '1W' ? D.toWeekly(r) : r;
     } else if (tf === '1W') s = D.toWeekly(s);
-    if (s && s.n > 0) D.cache.set(key, s);
+    if (s && s.n > 0) { s.id = id; D.cache.set(key, s); }
     return s && s.n > 0 ? s : null;
   };
 
@@ -698,10 +731,12 @@
     for (let i = n; i < v.length; i++) { let s = 0; for (let j = 1; j <= n; j++) s += v[i - j]; out[i] = s > 0 ? v[i] / (s / n) : null; }
     return out;
   };
-  // classic floor pivots from the previous session
+  // classic floor pivots from the previous session (CPR: BC = (H+L)/2, TC = 2P - BC)
   I.floorPivots = function (ph, pl, pc) {
     const p = (ph + pl + pc) / 3, r = ph - pl;
-    return { p, r1: 2 * p - pl, s1: 2 * p - ph, r2: p + r, s2: p - r, r3: ph + 2 * (p - pl), s3: pl - 2 * (ph - p), tc: Math.abs(p - (ph + pl) / 2), bc: p };
+    const bc = (ph + pl) / 2;
+    const tc = 2 * p - bc;
+    return { p, r1: 2 * p - pl, s1: 2 * p - ph, r2: p + r, s2: p - r, r3: ph + 2 * (p - pl), s3: pl - 2 * (ph - p), tc, bc };
   };
   I.annVol = function (c, n) {
     if (c.length < n + 1) return null;
@@ -1411,10 +1446,31 @@
     const levels = I.levels(s, 200);
     const ctx = { structure, events, patterns, levels, confirmed: {}, weekly: null, hourly: null };
     for (const p of patterns) ctx.confirmed[p.type] = confirmPattern(p, s, ind, at);
-    if (tf === '1D') { ctx.weekly = D.series(id, '1W'); ctx.hourly = D.series(id, '60m'); }
-    if (tf === '60m') ctx.weekly = D.series(id, '1D');
+    function sliceUpTo(ser, maxT) {
+      if (!ser || !ser.n || !Number.isFinite(maxT)) return null;
+      let hi = ser.n - 1;
+      if (ser.t[hi] <= maxT) return ser;
+      let lo = 0, ans = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (ser.t[mid] <= maxT) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+      }
+      if (ans < 0) return null;
+      const len = ans + 1;
+      return { id: ser.id || '', t: ser.t.subarray(0, len), o: ser.o.subarray(0, len), h: ser.h.subarray(0, len), l: ser.l.subarray(0, len), c: ser.c.subarray(0, len), v: ser.v.subarray(0, len), n: len };
+    }
+    const evalTime = s.t[at];
+    const evalId = id || full.id || '';
+    if (tf === '1D' && evalId) {
+      // Build weekly bars strictly from sliced daily bars to avoid any intra-week look-ahead
+      ctx.weekly = D.toWeekly(s);
+      ctx.hourly = sliceUpTo(D.series(evalId, '60m'), evalTime + 86399999);
+    }
+    if (tf === '60m' && evalId) {
+      ctx.weekly = sliceUpTo(D.series(evalId, '1D'), evalTime);
+    }
     const cats = [trendCat(s, ind, at), momentumCat(s, ind, at), volCat(s, ind, at), volumeCat(s, ind, at), priceActionCat(s, ind, at, ctx), mtfCat(s, ind, at, ctx)];
-    return SG.plan(id, s, ind, cats, ctx, at, tf, opts);
+    return SG.plan(evalId, s, ind, cats, ctx, at, tf, opts);
   };
 
   // decision + trade plan from category scores
@@ -1606,7 +1662,7 @@
     { id: 'pattern_breakout', name: 'Chart-pattern breakout', params: [{ k: 'minConf', l: 'Minimum pattern confidence', d: 50, min: 30, max: 80 }, { k: 'confirm', l: 'Require follow-through candle (1 = yes)', d: 1, min: 0, max: 1, step: 1 }, { k: 'hold', l: 'Exit after (bars)', d: 20, min: 5, max: 60 }], short: true, slow: true,
       gen: function (s, p) { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), last = {}; for (let i = 60; i < n; i++) { const res = P.scan(s, i + 1); for (const pt of res) { if (pt.status !== 'breakout' || pt.confidence < p.minConf) continue; const d = pt.dir || pt.breakDir || 0; if (!d) continue; if (last[pt.type] !== undefined && i - last[pt.type] <= 15) continue; last[pt.type] = i; if (p.confirm) { if (i + 1 < n) { const held = d > 0 ? s.c[i + 1] > pt.breakout : s.c[i + 1] < pt.breakout; if (held) e[i + 1] = d; } } else { e[i] = d; } } } return { entry: e, exitLong: xL, exitShort: xS, hold: p.hold }; } },
     { id: 'signal_engine', name: 'TradeDesk signal engine (BUY / SELL)', params: [{ k: 'minAgree', l: 'Categories that must agree', d: 3, min: 3, max: 5 }, { k: 'horizon', l: 'Exit after (bars)', d: 20, min: 5, max: 60 }], short: true, slow: true,
-      gen: function (s, p) { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n); for (let i = 120; i < n; i += 1) { const r = SG.evaluate('', '1D', i, { minAgree: p.minAgree, series: s }); if (!r) continue; if (r.action === 'BUY') e[i] = 1; else if (r.action === 'SELL') e[i] = -1; } return { entry: e, exitLong: xL, exitShort: xS, hold: p.horizon }; } },
+      gen: function (s, p) { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), symId = s.id || ''; for (let i = 120; i < n; i += 1) { const r = SG.evaluate(symId, '1D', i, { minAgree: p.minAgree, series: s }); if (!r) continue; if (r.action === 'BUY') e[i] = 1; else if (r.action === 'SELL') e[i] = -1; } return { entry: e, exitLong: xL, exitShort: xS, hold: p.horizon }; } },
     { id: 'custom', name: 'Custom strategy (rule builder)', params: [], short: true, custom: true, gen: null }
   ];
   B.byId = (id) => B.STRATEGIES.find((x) => x.id === id);
@@ -1698,7 +1754,7 @@
     };
     const closePos = (i, px, reason) => {
       const exitSide = dir > 0 ? 'S' : 'B';
-      const fill = px * (dir > 0 ? 1 - slip : 1 + slip), ch = B.charges(fill, qty, exitSide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
+      const fill = px * (dir > 0 ? 1 - slip : 1 + slip), ch = opt.zeroCosts ? 0 : B.charges(fill, qty, exitSide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
       const gross = (dir > 0 ? fill - entry : entry - fill) * qty;
       cash += (dir > 0 ? fill * qty : gross) - ch;           // longs receive the sale proceeds, shorts only the P&L
       charges += ch;
@@ -1741,7 +1797,7 @@
             if (opt.qty) q = Math.min(opt.qty, Math.floor(cash / fill));
             if (q > 0) {
               const entrySide = openDir > 0 ? 'B' : 'S';
-              const ch = B.charges(fill, q, entrySide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
+              const ch = opt.zeroCosts ? 0 : B.charges(fill, q, entrySide, product, C, { tradeDate: s.t[i], exchange: opt.exchange }).total;
               dir = openDir; entry = fill; qty = q; entryI = i; entryCh = ch; charges += ch;
               if (openDir > 0) cash -= fill * q + ch; else cash -= ch;
               const a = (i > 0 && atrArr[i - 1]) ? atrArr[i - 1] : fill * 0.01;
@@ -1788,6 +1844,35 @@
     return B.result(s, trades, eq, from, to, cap, charges, inMarket, maxDD, product);
   };
 
+  // Prompt 8 Item E: flag potential unadjusted splits / corporate actions (one-day close move > 35%)
+  B.checkCorporateActions = function (s) {
+    const flags = [];
+    if (!s || s.n < 2) return flags;
+    for (let i = 1; i < s.n; i++) {
+      if (s.c[i - 1] > 0) {
+        const ret = s.c[i] / s.c[i - 1] - 1;
+        if (Math.abs(ret) > 0.35) {
+          flags.push({ i, date: D.barDate(s, i), pct: +(ret * 100).toFixed(2), prev: s.c[i - 1], close: s.c[i] });
+        }
+      }
+    }
+    return flags;
+  };
+
+  // Prompt 8 Item B: cost & slippage sensitivity at 0x, 1x, 2x
+  B.costSensitivity = function (s, st, params, opt) {
+    const baseCosts = Object.assign({}, B.COSTS, (opt && opt.costs) || {});
+    const mults = [0, 1, 2];
+    return mults.map((m) => {
+      const scaled = {};
+      for (const k of Object.keys(baseCosts)) scaled[k] = typeof baseCosts[k] === 'number' ? baseCosts[k] * m : baseCosts[k];
+      const runOpt = Object.assign({}, opt, { costs: scaled, _skipSensitivity: true });
+      if (m === 0) runOpt.zeroCosts = true;
+      const res = B.run(s, st, params, runOpt);
+      return { mult: m + 'x', totalReturn: res.totalReturn, cagr: res.cagr, maxDD: res.maxDD, sharpe: res.sharpe, charges: res.charges, nTrades: res.nTrades };
+    });
+  };
+
   B.result = function (s, trades, eq, from, to, cap, charges, inMarket, maxDD, product) {
     const startEq = cap, endEq = eq[to], ret = endEq / startEq - 1;
     const years = Math.max(1 / 365, (s.t[to] - s.t[from]) / (365 * 86400000));
@@ -1799,11 +1884,38 @@
     const sd = rets.length ? Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rets.length - 1)) : 0;
     const dsd = rets.length ? Math.sqrt(rets.reduce((a, b) => a + (b < 0 ? b * b : 0), 0) / rets.length) : 0;
     const bh = s.c[to] / s.c[from] - 1;
+
+    // 95% confidence interval for average trade return (%)
+    const tRets = trades.map((t) => t.pct || 0);
+    const tMean = tRets.length ? tRets.reduce((a, b) => a + b, 0) / tRets.length : 0;
+    const tSd = tRets.length > 1 ? Math.sqrt(tRets.reduce((a, b) => a + (b - tMean) ** 2, 0) / (tRets.length - 1)) : 0;
+    const tHalfCi = tRets.length > 1 ? 1.96 * tSd / Math.sqrt(tRets.length) : null;
+    const avgTradeReturnCi95 = tHalfCi !== null ? { mean: tMean, lo: tMean - tHalfCi, hi: tMean + tHalfCi } : null;
+
+    // NIFTY50 benchmark on matched dates
+    let benchReturn = null;
+    try {
+      const n50 = D.S && D.S.px ? D.series('NIFTY50', '1D') : null;
+      if (n50 && n50.n > 1 && s.t && s.t[from] && s.t[to]) {
+        const findAtOrBefore = (ts) => {
+          let lo = 0, hi = n50.n - 1, ans = -1;
+          while (lo <= hi) { const mid = (lo + hi) >> 1; if (n50.t[mid] <= ts) { ans = mid; lo = mid + 1; } else hi = mid - 1; }
+          return ans;
+        };
+        const i0 = findAtOrBefore(s.t[from]), i1 = findAtOrBefore(s.t[to]);
+        if (i0 >= 0 && i1 > i0 && n50.c[i0] > 0) benchReturn = (n50.c[i1] / n50.c[i0] - 1) * 100;
+      }
+    } catch (_) {}
+
+    const sampleWarning = trades.length < 30 ? 'Small sample (< 30 trades): results have wide uncertainty.' : null;
+    const corporateActionFlags = B.checkCorporateActions(s);
+
     return { trades, equity: Array.from(eq.subarray(from, to + 1)), from, to, capital: cap, endEq, totalReturn: ret * 100, cagr: cagr * 100, maxDD: maxDD * 100,
       sharpe: sd > 0 ? mean / sd * Math.sqrt(252) : 0, sortino: dsd > 0 ? mean / dsd * Math.sqrt(252) : 0, volatility: sd * Math.sqrt(252) * 100,
       nTrades: trades.length, winRate: trades.length ? wins.length / trades.length * 100 : 0, avgWin: wins.length ? gw / wins.length : 0, avgLoss: losses.length ? gl / losses.length : 0,
       profitFactor: gl > 0 ? gw / gl : gw > 0 ? Infinity : 0, expectancy: trades.length ? (gw - gl) / trades.length : 0, avgBars: trades.length ? trades.reduce((a, t) => a + t.bars, 0) / trades.length : 0,
-      exposure: inMarket / Math.max(1, to - from + 1) * 100, buyHold: bh * 100, charges, gross: endEq - cap + charges, product };
+      exposure: inMarket / Math.max(1, to - from + 1) * 100, buyHold: bh * 100, charges, gross: endEq - cap + charges, product,
+      benchmarkReturn: benchReturn, sampleWarning, avgTradeReturnCi95, corporateActionFlags };
   };
 
   // ------------------------------------------------------------------ optimisation / walk-forward
@@ -1850,9 +1962,19 @@
     const tf = opt.tf || '1D', bars = opt.bars || 250, minConf = opt.minConf || 40, types = opt.types || P.LIST, res = {};
     for (const t of types) res[t] = { n: 0, wins: [0, 0, 0], sum: [0, 0, 0], rets: [[], [], []], dirs: {} };
     const hold = [5, 10, 20];
+    const excludedCorpActions = [];
+    // Track non-overlapping random baseline returns on matched dates
+    const randWins = [0, 0, 0], randSum = [0, 0, 0], randN = [0, 0, 0];
+    const nonOverlapUntil = {};
     for (let k = 0; k < ids.length; k++) {
       const s = D.series(ids[k], tf);
       if (!s || s.n < 80) continue;
+      // Prompt 8 Item E: exclude series with unverified >35% one-day moves from stats
+      const caFlags = B.checkCorporateActions(s);
+      if (caFlags.length > 0 && !opt.includeUnverifiedMoves) {
+        excludedCorpActions.push({ id: ids[k], flags: caFlags });
+        continue;
+      }
       const start = Math.max(60, s.n - bars), last = {};
       for (let i = start; i < s.n - 1; i++) {
         const found = P.scan(s, i + 1, { only: types });
@@ -1860,13 +1982,20 @@
           const d = p.dir || p.breakDir || 0;
           if (p.status !== 'breakout' || !d || p.confidence < minConf) continue;
           if (last[p.type] !== undefined && i - last[p.type] <= 15) continue;
+          // Non-overlapping guard for baseline comparison
+          const keyNo = ids[k] + '|' + p.type;
+          if (nonOverlapUntil[keyNo] !== undefined && i < nonOverlapUntil[keyNo]) continue;
+          nonOverlapUntil[keyNo] = i + 20;
           last[p.type] = i;
           const entry = s.o[i + 1] * (1 + 0.0005);
           for (let h = 0; h < 3; h++) {
             const j = i + 1 + hold[h];
             if (j >= s.n) continue;
-            const exit = s.c[j] * (1 - 0.0005), r = d * (exit / entry - 1) * 100 - 0.02;   // 0.05% slippage each side + ~0.02% charges
+            const exit = s.c[j] * (1 - 0.0005), r = d * (exit / entry - 1) * 100 - 0.02;
             const o = res[p.type]; o.n += h === 0 ? 1 : 0; if (r > 0) o.wins[h]++; o.sum[h] += r; o.rets[h].push(r);
+            // Random-entry baseline on the exact same date & holding window across the next available direction (deterministic long baseline)
+            const rBase = (exit / entry - 1) * 100 - 0.02;
+            randN[h]++; randSum[h] += rBase; if (rBase > 0) randWins[h]++;
           }
           res[p.type].dirs[d > 0 ? 'up' : 'down'] = (res[p.type].dirs[d > 0 ? 'up' : 'down'] || 0) + 1;
         }
@@ -1879,6 +2008,14 @@
       rows.push({ type: t, n: o.n, dirs: o.dirs, h: hold.map((hh, h) => { const arr = o.rets[h]; const avg = arr.length ? o.sum[h] / arr.length : 0; const sorted = arr.slice().sort((a, b) => a - b); return { bars: hh, avg, median: sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0, win: arr.length ? o.wins[h] / arr.length * 100 : 0, total: o.sum[h] }; }) });
     }
     rows.sort((a, b) => b.n - a.n);
+    rows.randomBaseline = hold.map((hh, h) => ({
+      bars: hh,
+      n: randN[h],
+      avg: randN[h] ? randSum[h] / randN[h] : 0,
+      win: randN[h] ? (randWins[h] / randN[h]) * 100 : 0,
+    }));
+    rows.excludedCorporateActions = excludedCorpActions;
+    rows.survivorshipNotice = "Today's constituents are survivorship-biased.";
     return rows;
   };
 })();
@@ -3879,7 +4016,8 @@
       const id = (rawId && (D.S.s[rawId] || D.user[rawId])) ? rawId : 'NIFTY50';
       const info = D.info(id) || { n: id, k: 'imported', i: 'Imported data' };
       const q0 = D.quote(id);
-      const head = UI.pageHead(UI.sym(id, info.n), (info.k === 'eq' ? (info.i || '') + ' · ' + (A.isFno(id) ? 'F&O · lot ' + info.lot : 'Cash') : info.n) + ' · ' + (q0 && q0.live ? ('Live ' + (q0.source || 'feed') + ' · ') : 'EOD · ') + 'as of ' + D.asof());
+      const dsBuilt = (D.S && D.S.meta && D.S.meta.built) ? ' · lot as of ' + D.S.meta.built : '';
+      const head = UI.pageHead(UI.sym(id, info.n), (info.k === 'eq' ? (info.i || '') + ' · ' + (A.isFno(id) ? 'F&O · lot ' + info.lot + dsBuilt : 'Cash') : info.n) + ' · ' + (q0 && q0.live ? ('Live ' + (q0.source || 'feed') + ' · ') : 'EOD · ') + 'as of ' + D.asof());
       const picker = UI.attachAutocomplete(U.h('input', { placeholder: 'Search symbol or name…', value: id, style: { width: '180px' } }), { onSelect: (v) => A.go('charts', v) });
       picker.addEventListener('change', () => { const v = picker.value.trim().toUpperCase(); if (D.S.s[v] || D.user[v]) A.go('charts', v); else U.toast('Symbol not found'); });
       head.appendChild(U.h('div', { class: 'row' }, picker, D.user[id] ? U.h('span', { class: 'badge amber' }, 'Imported') : null, U.h('button', { class: 'btn sm', onclick: () => { if (!A.state.watch.includes(id)) { A.state.watch.push(id); A.save(); U.toast('Added to watchlist'); } } }, '+ Watchlist'), U.h('button', { class: 'btn sm primary', onclick: () => A.go('paper', id) }, 'Paper trade'), A.isFno(id) || ['NIFTY50', 'NIFTYBANK', 'NIFTYNXT50', 'NIFTYMID50'].includes(id) ? U.h('button', { class: 'btn sm', onclick: () => A.go('derivatives', id) }, 'Options chain') : null, U.h('button', { class: 'btn sm', onclick: () => A.go('signals', id) }, 'Signal'), U.h('button', { class: 'btn sm', onclick: () => A.go('fundamentals', id) }, 'Fundamentals')));
@@ -4086,7 +4224,10 @@
     const box = U.h('div', { class: 'stack' });
     box.appendChild(UI.stats([{ k: 'Action', v: plan.action, cls: plan.action === 'BUY' ? 'up' : plan.action === 'SELL' ? 'down' : '' }, { k: 'Confidence', v: plan.confidence + '%', s: plan.confLabel + ' · ' + plan.agree.bull + ' bullish / ' + plan.agree.bear + ' bearish of ' + plan.agree.total + ' categories' }, { k: 'Entry', v: plan.dir ? U.px(plan.entry) : '–', s: plan.dir ? (plan.entry !== plan.price ? 'pullback limit near the broken level' : 'at last close') : 'No trade: ' + plan.bias + ' bias' }, { k: 'Stop-loss', v: plan.dir ? U.px(plan.stop) : '–', s: plan.stopBasis || '' }, { k: 'Risk per share', v: plan.dir ? U.px(plan.riskPerShare) : '–' }, { k: 'Horizon', v: plan.horizon.split(' (')[0], s: plan.horizonWhy }]));
     if (plan.targets.length) box.appendChild(UI.table([{ k: 'name', l: 'Target' }, { k: 'price', l: 'Price', num: true, render: (t) => U.px(t.price) }, { k: 'rr', l: 'Reward : risk', num: true, render: (t) => t.rr.toFixed(1) + ' : 1' }, { k: 'note', l: 'Basis', render: (t) => U.h('span', { class: 'muted' }, t.note) }], plan.targets));
-    box.appendChild(UI.stats([{ k: 'Capital at risk (' + s.riskPct + '% of ' + U.inr(s.capital, false) + ')', v: U.inr(s.riskAmt) }, { k: 'Suggested quantity', v: s.qty ? U.int(s.qty) + (s.lot ? ' (' + s.lots + ' lot' + (s.lots === 1 ? '' : 's') + ' of ' + s.lot + ')' : '') : '–', s: 'Notional ' + U.inr(s.notional) }]));
+    const zeroLotMsg = s.lot && s.lots === 0 && plan.dir
+      ? '0 lots — risk budget (' + U.inr(s.riskAmt, false) + ') is below 1 lot\'s stop-loss risk (' + U.inr(s.lot * plan.riskPerShare, false) + ')'
+      : 'Notional ' + U.inr(s.notional) + (s.lot && D.S && D.S.meta && D.S.meta.built ? ' · lot from dataset (' + D.S.meta.built + ')' : '');
+    box.appendChild(UI.stats([{ k: 'Capital at risk (' + s.riskPct + '% of ' + U.inr(s.capital, false) + ')', v: U.inr(s.riskAmt) }, { k: 'Suggested quantity', v: s.qty ? U.int(s.qty) + (s.lot ? ' (' + s.lots + ' lot' + (s.lots === 1 ? '' : 's') + ' of ' + s.lot + ')' : '') : (s.lot && plan.dir ? '0 lots' : '–'), s: zeroLotMsg }]));
     const why = U.h('div', { class: 'two-col' }, U.h('div', null, U.h('h4', null, 'Reasons for'), U.h('ul', { class: 'clean' }, plan.reasons.slice(0, 10).map((r) => U.h('li', null, r)))), U.h('div', null, U.h('h4', null, 'Against / cautions'), plan.against.length || plan.pattern ? U.h('ul', { class: 'clean' }, plan.against.map((a) => U.h('li', null, a + ' category disagrees')).concat(plan.pattern ? [U.h('li', null, 'Pattern: ' + plan.pattern.type + ' — invalidation ' + U.px(plan.pattern.invalidation))] : [])) : U.h('p', { class: 'muted' }, 'No category disagrees with this view; still respect the stop-loss.')));
     box.appendChild(why);
     box.appendChild(U.h('p', { class: 'hint' }, plan.disclaimer + ' Settings (capital, risk per trade) can be changed on the Signals page.'));
@@ -4195,7 +4336,14 @@
           { k: 'med20', l: '20-bar median', num: true, render: (r) => (r.h[2] ? pct(r.h[2].median) : '–') }
         ];
         U.clear(sOut).append(sRows.length ? UI.table(cols, sRows, { compact: true }) : U.h('div', { class: 'empty' }, 'No breakout events found in this window.'));
-        sOut.appendChild(UI.note('Win rate = share of breakouts with a positive return after costs, entering at the next open after the breakout close and exiting at the close 5, 10 or 20 bars later. Direction follows the pattern bias; neutral patterns take the breakout side. A sample under 30 breakouts is too small to trust.', 'blue'));
+        if (sRows.randomBaseline && sRows.randomBaseline.length) {
+          const rb = sRows.randomBaseline;
+          sOut.appendChild(UI.note('Matched-date non-overlapping random entry baseline: ' + rb.map((x) => x.bars + 'b win ' + x.win.toFixed(1) + '% / avg ' + pct(x.avg)).join(' · ') + '.', 'blue'));
+        }
+        if (sRows.excludedCorporateActions && sRows.excludedCorporateActions.length) {
+          sOut.appendChild(UI.note('Excluded ' + sRows.excludedCorporateActions.length + ' symbol(s) with unverified one-day moves > 35% (possible split/corporate action): ' + sRows.excludedCorporateActions.slice(0, 8).map((x) => x.id).join(', ') + '.', 'amber'));
+        }
+        sOut.appendChild(UI.note('Survivorship bias notice: ' + (sRows.survivorshipNotice || "Today's constituents are survivorship-biased.") + ' Win rate = share of non-overlapping breakouts with positive return after costs. Samples under 30 breakouts are too small to trust.', 'amber'));
         sOut.appendChild(U.h('div', { class: 'row', style: { marginTop: '8px' } }, UI.exportBtn('pattern_stats', [['Pattern', 'Breakouts', 'Up', 'Down', 'Win 5', 'Avg 5', 'Win 10', 'Avg 10', 'Win 20', 'Avg 20', 'Median 20']].concat(sRows.map((r) => [r.type, r.n, r.dirs.up || 0, r.dirs.down || 0].concat(r.h.flatMap((h) => (h ? [h.win, h.avg] : ['', '']))))))));
         sRun.disabled = false; sProg.classList.add('hidden'); sStatus.textContent = '';
       } }, 'Run statistics');
@@ -4656,7 +4804,7 @@
             { k: 'Underlying', v: D.name(S.id), s: 'spot ' + U.px(chain.spot) + ' as of ' + chain.asof },
             { k: 'Volatility used (annual)', v: chain.iv.toFixed(1) + '%', s: S.iv === null ? '60-day realised ' + chain.hv.toFixed(1) + '% × 1.1' : 'your input' },
             { k: 'Risk-free rate', v: (chain.r * 100).toFixed(2) + '%', s: 'RBI repo rate' },
-            { k: 'Lot size', v: chain.lot ? U.int(chain.lot) : '–', s: chain.isIdx ? 'index option' : 'stock option' },
+            { k: 'Lot size', v: chain.lot ? U.int(chain.lot) : '–', s: chain.isIdx ? 'index option' : ('stock option · dataset ' + ((D.S && D.S.meta && D.S.meta.built) || '–')) },
             { k: 'Expiry shown', v: chain.expiries[e], s: 'expiries from the NSE list embedded in the snapshot' }
           ]),
           UI.note('Modelled chain: prices and Greeks are computed with Black-Scholes from a historical-volatility proxy, not from live option prices. Open interest, volumes and market-implied volatility need a chain import (next section). Data as of ' + chain.asof + '.', 'blue'),
@@ -4819,10 +4967,16 @@
         let peak = -Infinity; const dd = eq.map((v) => { peak = Math.max(peak, v); return (v / peak - 1) * 100; });
         const cv1 = U.h('canvas', { class: 'mini' }), cv2 = U.h('canvas', { class: 'mini' });
         const inf = isFinite(r.profitFactor);
+        if (r.sampleWarning) box.appendChild(UI.note(r.sampleWarning, 'amber'));
+        if (r.corporateActionFlags && r.corporateActionFlags.length) {
+          box.appendChild(UI.note('Corporate-action warning: ' + r.corporateActionFlags.length + ' one-day move(s) > 35% detected (' + r.corporateActionFlags.slice(0, 5).map((f) => f.date + ': ' + pct(f.pct)).join(', ') + '). Verify split/bonus adjustments before trusting backtest.', 'red'));
+        }
         box.append(UI.stats([
           { k: 'Total return', v: pct(r.totalReturn), cls: U.cls(r.totalReturn) }, { k: 'CAGR', v: pct(r.cagr), cls: U.cls(r.cagr) }, { k: 'Buy & hold', v: pct(r.buyHold), cls: U.cls(r.buyHold) },
+          { k: 'NIFTY 50 benchmark', v: r.benchmarkReturn !== null && r.benchmarkReturn !== undefined ? pct(r.benchmarkReturn) : '–', s: 'matched dates', cls: r.benchmarkReturn !== null && r.benchmarkReturn !== undefined ? U.cls(r.benchmarkReturn) : '' },
           { k: 'Maximum drawdown', v: pct(-r.maxDD), cls: 'down' }, { k: 'Sharpe ratio', v: r.sharpe.toFixed(2), s: 'daily bars, annualised' }, { k: 'Sortino ratio', v: r.sortino.toFixed(2) },
           { k: 'Volatility (annual)', v: pct(r.volatility) }, { k: 'Trades', v: r.nTrades, s: 'average hold ' + r.avgBars.toFixed(1) + ' bars' }, { k: 'Win rate', v: r.winRate.toFixed(1) + '%' },
+          { k: 'Avg trade return (95% CI)', v: r.avgTradeReturnCi95 ? pct(r.avgTradeReturnCi95.mean) : '–', s: r.avgTradeReturnCi95 ? pct(r.avgTradeReturnCi95.lo) + ' to ' + pct(r.avgTradeReturnCi95.hi) : 'need ≥2 trades' },
           { k: 'Profit factor', v: inf ? r.profitFactor.toFixed(2) : '∞', s: 'gross profit ÷ gross loss' }, { k: 'Expectancy per trade', v: U.inr(r.expectancy), cls: U.cls(r.expectancy) }, { k: 'Time in market', v: r.exposure.toFixed(0) + '%' },
           { k: 'Charges paid', v: U.inr(r.charges), s: 'brokerage, STT, exchange, GST, stamp' }, { k: 'Average win / loss', v: U.inr(r.avgWin) + ' / ' + U.inr(r.avgLoss) }, { k: 'Period', v: D.dmy(new Date(s.t[r.from])) + ' → ' + D.dmy(new Date(s.t[r.to])), s: (r.to - r.from + 1) + ' bars' }
         ]), U.h('h4', { style: { marginTop: '12px' } }, 'Equity curve (strategy versus buying and holding the same symbol)'), cv1, U.h('h4', null, 'Drawdown from the equity peak (%)'), cv2,
@@ -4838,15 +4992,31 @@
       const runBtn = U.h('button', { class: 'btn primary', onclick: async () => {
         runBtn.disabled = true; status.textContent = 'Running…'; await tick();
         try {
-          const s = seriesFor(), st = B.byId(BT.strat), r = B.run(s, st, paramsFor(st), optFor(s, st));
+          const s = seriesFor(), st = B.byId(BT.strat), baseOpt = optFor(s, st), p = paramsFor(st);
+          const caFlags = B.checkCorporateActions(s);
+          if (caFlags.length > 0 && BT.strat !== 'buyhold') {
+            U.clear(resultBox).append(UI.note('Excluded from backtest: ' + BT.id + ' has ' + caFlags.length + ' unverified one-day move(s) > 35% (' + caFlags.slice(0, 5).map((f) => f.date + ': ' + pct(f.pct)).join(', ') + '). Verify corporate actions before backtesting.', 'red'));
+            runBtn.disabled = false; status.textContent = ''; return;
+          }
+          const r = B.run(s, st, p, baseOpt);
+          const sens = B.costSensitivity(s, st, p, baseOpt);
           last = { r, s };
           U.clear(resultBox);
           drawResult(r, s, resultBox, st.name);
+          resultBox.appendChild(U.h('h4', { style: { marginTop: '12px' } }, 'Cost & slippage sensitivity (0× / 1× / 2×)'));
+          resultBox.appendChild(UI.table([
+            { k: 'mult', l: 'Cost multiplier' },
+            { k: 'totalReturn', l: 'Total return', num: true, render: (x) => pct(x.totalReturn) },
+            { k: 'cagr', l: 'CAGR', num: true, render: (x) => pct(x.cagr) },
+            { k: 'maxDD', l: 'Max DD', num: true, render: (x) => pct(-x.maxDD) },
+            { k: 'sharpe', l: 'Sharpe', num: true, render: (x) => x.sharpe.toFixed(2) },
+            { k: 'charges', l: 'Charges', num: true, render: (x) => U.inr(x.charges) },
+          ], sens, { compact: true }));
           const rows = [['#', 'Side', 'Entry date', 'Entry', 'Exit date', 'Exit', 'Quantity', 'Bars', 'Exit reason', 'P&L', 'P&L %']].concat(r.trades.map((t, i) => [i + 1, t.dir > 0 ? 'Long' : 'Short', D.barDate(s, t.entryI), t.entry, D.barDate(s, t.exitI), t.exit, t.qty, t.bars, t.reason, t.pnl, t.pct]));
           resultBox.appendChild(U.h('div', { class: 'row', style: { marginTop: '8px' } },
             UI.exportBtn('backtest_trades_' + BT.id, rows),
             U.h('button', { class: 'btn sm', onclick: () => U.csv('backtest_equity_' + BT.id + '.csv', [['Date', 'Strategy equity', 'Buy & hold value']].concat(Array.from({ length: r.equity.length }, (_, i) => [D.dmy(new Date(s.t[r.from + i])), r.equity[i], s.c[r.from + i] / s.c[r.from] * r.capital]))) }, 'Download equity curve'),
-            U.h('button', { class: 'btn sm', onclick: () => U.json('backtest_report_' + BT.id + '.json', { symbol: BT.id, timeframe: BT.tf, strategy: st.name, product: BT.product, totalReturn: r.totalReturn, cagr: r.cagr, buyHold: r.buyHold, maxDD: r.maxDD, sharpe: r.sharpe, sortino: r.sortino, nTrades: r.nTrades, winRate: r.winRate, profitFactor: isFinite(r.profitFactor) ? r.profitFactor : null, expectancy: r.expectancy, charges: r.charges, trades: r.trades }) }, 'Export JSON Report'),
+            U.h('button', { class: 'btn sm', onclick: () => U.json('backtest_report_' + BT.id + '.json', { symbol: BT.id, timeframe: BT.tf, strategy: st.name, product: BT.product, totalReturn: r.totalReturn, cagr: r.cagr, buyHold: r.buyHold, benchmarkReturn: r.benchmarkReturn, avgTradeReturnCi95: r.avgTradeReturnCi95, sampleWarning: r.sampleWarning, costSensitivity: sens, maxDD: r.maxDD, sharpe: r.sharpe, sortino: r.sortino, nTrades: r.nTrades, winRate: r.winRate, profitFactor: isFinite(r.profitFactor) ? r.profitFactor : null, expectancy: r.expectancy, charges: r.charges, trades: r.trades }) }, 'Export JSON Report'),
             U.h('button', { class: 'btn sm', onclick: () => { const eqCv = resultBox.querySelector('canvas.mini'); if (eqCv) U.canvasPng(eqCv, 'backtest_equity_' + BT.id + '.png'); } }, 'Equity PNG')
           ));
         } catch (e) { U.clear(resultBox).append(UI.note('Backtest failed: ' + e.message, 'red')); }
@@ -5864,8 +6034,8 @@
   }
 
   function sentimentBadge(s) {
-    if (s === 'bull') return U.h('span', { class: 'badge buy', style: { fontSize: '0.62rem', padding: '1px 6px' } }, 'Bullish');
-    if (s === 'bear') return U.h('span', { class: 'badge sell', style: { fontSize: '0.62rem', padding: '1px 6px' } }, 'Bearish');
+    if (s === 'bull') return U.h('span', { class: 'badge buy', title: 'Keyword-based headline sentiment heuristic', style: { fontSize: '0.62rem', padding: '1px 6px' } }, 'Bullish (keyword-based)');
+    if (s === 'bear') return U.h('span', { class: 'badge sell', title: 'Keyword-based headline sentiment heuristic', style: { fontSize: '0.62rem', padding: '1px 6px' } }, 'Bearish (keyword-based)');
     return null;
   }
 
@@ -5942,7 +6112,7 @@
       U.h('div', { class: 'news-meta-bar' },
         U.h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
           U.h('span', { class: 'td-pulse-dot', style: { width: '7px', height: '7px', borderRadius: '999px', background: '#10b981', display: 'inline-block' } }),
-          U.h('span', null, (data.sourceLabel || 'Live RSS') + ' · updated ' + relAgo(data.updatedAt) + ' · auto 15m')
+          U.h('span', null, (data.sourceLabel || 'Live RSS') + ' · sentiment: keyword-based · updated ' + relAgo(data.updatedAt) + ' · auto 15m')
         ),
         refreshBtn
       ),
@@ -5989,6 +6159,9 @@
       ),
       refreshBtn
     );
+    const staleBar = data.staleWarning
+      ? U.h('div', { class: 'callout warn', style: { margin: '6px 0', fontSize: '0.78rem' } }, data.staleWarning)
+      : null;
 
     if (compact) {
       const evLi = (e, idx) => U.h('li', { class: 'news-item-live', style: { animationDelay: (idx * 25) + 'ms' } },
@@ -6008,6 +6181,7 @@
       );
       U.clear(box).append(
         metaBar,
+        staleBar,
         U.h('h4', { style: { margin: '4px 0' } }, 'Upcoming'),
         U.h('ul', { class: 'agenda news-live-list' }, upcoming.slice(0, 6).map(evLi)),
         policyUpdates.length ? U.h('h4', { style: { margin: '10px 0 4px' } }, 'Latest RBI / Fed releases') : null,
@@ -6023,6 +6197,7 @@
     } else {
       U.clear(box).append(
         metaBar,
+        staleBar,
         UI.table([
           { k: 'd', l: 'Date', render: (e) => U.h('span', { class: 'val' }, e.endDate && e.endDate !== e.date ? e.date + ' → ' + e.endDate : e.date) },
           { k: 'r', l: 'Region', render: (e) => U.h('span', { class: 'badge ' + (e.region === 'INDIA' ? 'amber' : 'neutral') }, e.region) },

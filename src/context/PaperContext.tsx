@@ -17,6 +17,7 @@ import {
   saveSoundSettings,
   triggerAlert,
 } from '../lib/soundAlerts';
+import { getAuthHeaders } from '../lib/authClient';
 
 export type PaperOrderSide = 'BUY' | 'SELL';
 export type PaperOrderType = 'MARKET' | 'LIMIT';
@@ -709,6 +710,39 @@ export function PaperProvider({
       if (notional > account.cash) {
         return { ok: false, error: `Insufficient cash (₹${Math.round(account.cash).toLocaleString('en-IN')} available).` };
       }
+
+      // Prompt 8 Item D: daily loss limit blocks new paper orders
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const realizedToday = account.trades
+        .filter((t) => (t.closedAt || '').slice(0, 10) === todayIso)
+        .reduce((acc, t) => acc + (Number(t.pnl) || 0), 0);
+      const dailyLossLimitAmt = (account.initialCapital || DEFAULT_PAPER_CAPITAL) * 0.03; // 3% default per config/market-rules.json
+      if (realizedToday <= -dailyLossLimitAmt) {
+        return {
+          ok: false,
+          error: `Daily loss limit reached (₹${Math.round(realizedToday).toLocaleString('en-IN')} ≤ -₹${Math.round(dailyLossLimitAmt).toLocaleString('en-IN')}). New paper orders blocked for today.`,
+        };
+      }
+
+      // Prompt 8 Item D: sector exposure warning above 30% of account equity
+      const sectorOf = (sym: string, seg: MarketSegment | 'EQUITY'): string => {
+        if (seg !== 'EQUITY') return seg;
+        const info = (window as unknown as { TD?: { data?: { info?: (id: string) => { i?: string } | null } } }).TD?.data?.info?.(sym.toUpperCase());
+        return info?.i || 'EQUITY';
+      };
+      const targetSector = sectorOf(draft.symbol, draft.segment);
+      const currentSectorNotional = account.positions
+        .filter((p) => sectorOf(p.symbol, p.segment) === targetSector)
+        .reduce((acc, p) => acc + p.entryPrice * p.qty, 0);
+      const totalEquity = Math.max(1, account.initialCapital || account.cash + account.positions.reduce((a, p) => a + p.entryPrice * p.qty, 0));
+      const nextSectorPct = ((currentSectorNotional + notional) / totalEquity) * 100;
+      if (nextSectorPct > 30) {
+        window.TD?.util?.toast?.(
+          `Sector exposure warning: ${targetSector} will be ${nextSectorPct.toFixed(1)}% of equity (> 30%).`,
+          'amber'
+        );
+      }
+
       const nowIso = new Date().toISOString();
       const label = draft.contractSymbol || draft.symbol;
 
@@ -1087,9 +1121,10 @@ export function PaperProvider({
   useEffect(() => {
     const sync = async () => {
       try {
+        const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
         const resp = await fetch('/api/paper/sync', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({
             positions: account.positions.map((p) => ({
               id: p.id,

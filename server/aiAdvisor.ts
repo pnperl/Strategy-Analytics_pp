@@ -135,6 +135,7 @@ export interface TradePlanResponse {
   rationale: string[];
   riskWarnings: string[];
   modelUsed: string;
+  estimateLabel?: 'model estimate';
   cached?: boolean;
   fastPath?: boolean;
 }
@@ -296,10 +297,13 @@ export async function generateTradePlan(req: TradePlanRequest): Promise<TradePla
     tgP: Math.max(req.targetPct, Number((req.slPct * 1.6).toFixed(1))),
   };
 
-  const cacheKey = `plan:${req.symbol}:${Math.round(req.spot)}:${req.bias}:${req.dte}`;
+  const oiKey = String(req.oiFlow || 'none').toLowerCase().replace(/\s+/g, '_').slice(0, 24);
+  const legKey = String(req.suggestedContract || 'auto').toUpperCase().replace(/\s+/g, '_');
+  const premKey = Number.isFinite(Number(req.suggestedLtp)) ? Number(req.suggestedLtp).toFixed(2) : '0';
+  const cacheKey = `plan:${req.symbol}:${Math.round(req.spot)}:${req.bias}:${req.dte}:${legKey}:${premKey}:${oiKey}:${Number(req.pcr || 0).toFixed(2)}`;
   const sys =
-    'You are a concise Indian F&O & MCX options risk advisor. Return strict JSON. Enforce minimum R:R >= 1.6 for BUY_CE/BUY_PE trades using the provided ltp/slP/tgP. Prefer slight-ITM strikes. Keep rationale to 2-4 crisp bullets and riskWarnings to 1-2 crisp warnings. Do not fabricate broker orders.';
-  const prompt = `Analyze setup JSON and produce trade plan: ${JSON.stringify(compactPayload)}`;
+    'You are a concise Indian F&O & MCX options risk advisor. Return strict JSON. Lock entryPrice exactly to the provided ltp. Keep stop/target within nearest S1/R1 mapped by delta. Enforce minimum R:R >= 1.6 for BUY_CE/BUY_PE trades. Prefer slight-ITM strikes. Keep rationale to 2-4 crisp bullets and riskWarnings to 1-2 crisp warnings. Do not fabricate broker orders.';
+  const prompt = `Analyze setup JSON and produce trade plan (all numeric outputs are model estimates): ${JSON.stringify(compactPayload)}`;
 
   const res = await runWithFailover<Omit<TradePlanResponse, 'modelUsed' | 'cached'>>(
     prompt,
@@ -309,19 +313,64 @@ export async function generateTradePlan(req: TradePlanRequest): Promise<TradePla
     (p) => p.action === 'WAIT'
   );
 
-  // Guard minimum R:R >= 1.6 if model returns an entry
+  // Lock entryPrice to provided suggestedLtp, clamp SL/Target inside nearest S1/R1 mapped via delta, and enforce R:R >= 1.6
   const d = { ...res.data };
-  if (d.action !== 'WAIT' && d.entryPrice > 0) {
-    const sl = d.stopLoss > 0 && d.stopLoss < d.entryPrice ? d.stopLoss : d.entryPrice * (1 - req.slPct / 100);
-    const risk = Math.max(d.entryPrice - sl, d.entryPrice * 0.05);
-    const minTarget = d.entryPrice + risk * 1.6;
-    const tg = d.targetPrice >= minTarget ? d.targetPrice : minTarget;
-    d.stopLoss = Number(sl.toFixed(2));
-    d.targetPrice = Number(tg.toFixed(2));
-    d.riskReward = Number(((tg - d.entryPrice) / risk).toFixed(2));
+  const lockedLtp = req.suggestedLtp != null && Number.isFinite(req.suggestedLtp) && req.suggestedLtp > 0 ? Number(req.suggestedLtp) : 0;
+  if (d.action !== 'WAIT') {
+    const entry = lockedLtp > 0 ? lockedLtp : d.entryPrice;
+    d.entryPrice = Number(entry.toFixed(2));
+    if (d.entryPrice > 0) {
+      const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(Number(req.suggestedDelta ?? 0.5))));
+      let sl = d.stopLoss > 0 && d.stopLoss < d.entryPrice ? d.stopLoss : d.entryPrice * (1 - req.slPct / 100);
+      let tg = d.targetPrice > d.entryPrice ? d.targetPrice : d.entryPrice * (1 + Math.max(req.targetPct, req.slPct * 1.6) / 100);
+
+      // Clamp stop/target against nearest S1/R1 mapped onto option premium
+      const isCall = d.action === 'BUY_CE';
+      if (isCall) {
+        if (req.nearestS1 != null && Number.isFinite(req.nearestS1) && req.nearestS1 < req.spot) {
+          const optSlFloor = Math.max(0.05, d.entryPrice - (req.spot - req.nearestS1) * absDelta);
+          if (sl < optSlFloor) {
+            sl = optSlFloor;
+            d.riskWarnings = [...(d.riskWarnings || []), 'Stop-loss clamped to S1 option-equivalent level (model estimate).'];
+          }
+        }
+        if (req.nearestR1 != null && Number.isFinite(req.nearestR1) && req.nearestR1 > req.spot) {
+          const optTgCap = d.entryPrice + (req.nearestR1 - req.spot) * absDelta;
+          if (tg > optTgCap) {
+            tg = optTgCap;
+            d.riskWarnings = [...(d.riskWarnings || []), 'Target clamped to R1 option-equivalent level (model estimate).'];
+          }
+        }
+      } else if (d.action === 'BUY_PE') {
+        if (req.nearestR1 != null && Number.isFinite(req.nearestR1) && req.nearestR1 > req.spot) {
+          const optSlFloor = Math.max(0.05, d.entryPrice - (req.nearestR1 - req.spot) * absDelta);
+          if (sl < optSlFloor) {
+            sl = optSlFloor;
+            d.riskWarnings = [...(d.riskWarnings || []), 'Stop-loss clamped to R1 option-equivalent level (model estimate).'];
+          }
+        }
+        if (req.nearestS1 != null && Number.isFinite(req.nearestS1) && req.nearestS1 < req.spot) {
+          const optTgCap = d.entryPrice + (req.spot - req.nearestS1) * absDelta;
+          if (tg > optTgCap) {
+            tg = optTgCap;
+            d.riskWarnings = [...(d.riskWarnings || []), 'Target clamped to S1 option-equivalent level (model estimate).'];
+          }
+        }
+      }
+
+      const risk = Math.max(d.entryPrice - sl, 0.05);
+      const rr = (tg - d.entryPrice) / risk;
+      if (rr < 1.6) {
+        d.action = 'WAIT';
+        d.riskWarnings = [...(d.riskWarnings || []), `Rejected to WAIT: S1/R1-clamped R:R (${rr.toFixed(2)}) is below minimum 1.6.`];
+      }
+      d.stopLoss = Number(sl.toFixed(2));
+      d.targetPrice = Number(tg.toFixed(2));
+      d.riskReward = Number(rr.toFixed(2));
+    }
   }
 
-  return { ...d, modelUsed: res.modelUsed, cached: res.cached };
+  return { ...d, estimateLabel: 'model estimate', modelUsed: res.modelUsed, cached: res.cached };
 }
 
 export interface MarketScanItemInput {

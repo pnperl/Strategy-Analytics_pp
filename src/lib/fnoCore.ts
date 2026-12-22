@@ -304,7 +304,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     id: 'MCX_ZINC',
     displayName: 'MCX Zinc (1kg)',
     tdId: '',
-    yahooTicker: 'HG=F',
+    yahooTicker: '',
     exchange: 'MCX',
     segment: 'MCX_METAL',
     marketGroup: 'MCX',
@@ -339,6 +339,43 @@ export function isQuoteFresh(
 
 export function getFnoSpec(id: string): FnoSymbolSpec {
   return FNO_SYMBOL_MAP[id.toUpperCase()] || FNO_SYMBOLS[0];
+}
+
+type MinimalMarketRuleRow = { key: string; value: number; effectiveFrom: string };
+type MinimalMarketRules = { groups?: Record<string, MinimalMarketRuleRow[]> };
+let runtimeMarketRules: MinimalMarketRules | null = null;
+
+export function setRuntimeMarketRules(rules: MinimalMarketRules | null): void {
+  runtimeMarketRules = rules;
+}
+
+// Date-dependent lot sizes driven by config/market-rules.json when loaded.
+// Fallback preserves SENSEX: 20 through Dec-2026 expiry (<= 2026-12-31), 25 from 2027-01-01.
+export function getEffectiveLotSize(id: string, tradeDateIso?: string): number {
+  const upper = String(id || '').toUpperCase();
+  const dateStr = (tradeDateIso || new Date().toISOString().slice(0, 10)).slice(0, 10);
+  if (runtimeMarketRules?.groups) {
+    const idxRows = runtimeMarketRules.groups.indexLots || [];
+    let best: MinimalMarketRuleRow | null = null;
+    for (const r of idxRows) {
+      if (r.key.toUpperCase() === upper && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+        best = r;
+      }
+    }
+    if (best) return best.value;
+    const mcxRows = runtimeMarketRules.groups.mcxContracts || [];
+    for (const r of mcxRows) {
+      if (r.key.toUpperCase() === `${upper}.LOT` && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+        best = r;
+      }
+    }
+    if (best) return best.value;
+  }
+  if (upper === 'SENSEX') {
+    return dateStr >= '2027-01-01' ? 25 : 20;
+  }
+  const spec = FNO_SYMBOL_MAP[upper];
+  return spec ? spec.lotSize : 1;
 }
 
 // ============================================================ Compact Indian Number Formatting

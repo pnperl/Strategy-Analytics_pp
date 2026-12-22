@@ -14,6 +14,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { getAuthHeaders } from '../lib/authClient';
 import {
   FNO_SYMBOLS,
   QUOTE_MAX_AGE_MS,
@@ -565,9 +566,10 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         let aiRationale = dir.directionNote;
         if (cfg.useAiVerification && gr.suggestedLeg) {
           try {
+            const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
             const resp = await fetch('/api/ai/trade-plan', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers,
               body: JSON.stringify({
                 symbol: sym,
                 spot,

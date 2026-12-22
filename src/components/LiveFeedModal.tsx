@@ -12,7 +12,7 @@ interface LiveFeedModalProps {
   liveCount: number;
   activeSource: string;
   lastError: string | null;
-  onSwitchMode: (mode: FeedMode, customUrl?: string) => Promise<void>;
+  onSwitchMode: (mode: FeedMode, customUrl?: string, adminToken?: string) => Promise<void>;
   onRefreshNow: () => Promise<void>;
 }
 
@@ -29,6 +29,7 @@ export function LiveFeedModal({
   onRefreshNow,
 }: LiveFeedModalProps) {
   const [urlInput, setUrlInput] = useState(flattradeUrl);
+  const [adminToken, setAdminToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
@@ -71,7 +72,7 @@ export function LiveFeedModal({
     setBusy(true);
     setFeedback(null);
     try {
-      await onSwitchMode('flattrade', trimmed);
+      await onSwitchMode('flattrade', trimmed, adminToken.trim());
       setFeedback({ kind: 'ok', text: 'Flattrade feed connected and polling live ticks.' });
     } catch (err) {
       setFeedback({
@@ -208,7 +209,7 @@ export function LiveFeedModal({
           <label htmlFor="ft-feed-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
             Flattrade Oracle Read-Only Feed URL (optional, proxied server-side)
           </label>
-          <div className="flex gap-2">
+          <div className="flex flex-col sm:flex-row gap-2">
             <input
               id="ft-feed-url"
               type="url"
@@ -216,6 +217,15 @@ export function LiveFeedModal({
               onChange={(e) => setUrlInput(e.target.value)}
               placeholder="http://140.245.0.246:8080/latest_ticks.json"
               className="flex-1 bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] rounded-lg px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-slate-100"
+            />
+            <input
+              id="ft-admin-token"
+              type="password"
+              value={adminToken}
+              onChange={(e) => setAdminToken(e.target.value)}
+              placeholder="Admin token"
+              autoComplete="off"
+              className="sm:w-40 bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] rounded-lg px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-slate-100"
             />
             <button
               type="button"
@@ -226,6 +236,9 @@ export function LiveFeedModal({
               {busy ? 'Testing...' : 'Connect'}
             </button>
           </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Saving the feed URL requires the server&apos;s <span className="font-mono-num">ADMIN_TOKEN</span> (kept in memory only).
+          </p>
         </div>
 
         {(feedback || lastError) && (

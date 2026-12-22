@@ -4,7 +4,22 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import dnsCb from 'node:dns';
 import dns from 'node:dns/promises';
+import {
+  createRateLimiter,
+  handleIssueSession,
+  requireAdminToken,
+  requireAuth,
+} from './server/auth.ts';
+import {
+  clearMarketRulesOverride,
+  loadDefaultMarketRules,
+  loadEffectiveMarketRules,
+  saveMarketRulesOverride,
+} from './server/marketRules.ts';
 import {
   generateMarketScan,
   generateTradePlan,
@@ -499,7 +514,96 @@ function normalizeFlattradePayload(payload: unknown): {
 let flattradeFeedUrl = (process.env.FLATTRADE_FEED_URL || '').trim();
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '64kb' }));
+
+const authRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, name: 'auth session' });
+const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 20, name: 'AI advisor' });
+const paperRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, name: 'paper trading' });
+const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 15, name: 'admin config' });
+
+app.post('/api/auth/session', authRateLimit, handleIssueSession);
+
+// Connection-time IP-pinned HTTP(S) GET with redirect rejection (no DNS rebinding / no 3xx follow).
+function safeHttpGetJson(targetUrl: URL, timeoutMs = 6000): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const isHttps = targetUrl.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    const rawHost = targetUrl.hostname.replace(/^\[|\]$/g, '');
+
+    const pinnedLookup = (
+      hostname: string,
+      _opts: dnsCb.LookupOptions,
+      cb: (err: NodeJS.ErrnoException | null, address: string | dnsCb.LookupAddress[], family?: number) => void
+    ) => {
+      if (net.isIP(hostname)) {
+        if (isPrivateIp(hostname)) {
+          cb(new Error('Blocked private or loopback IP at connection time.'), '', undefined);
+          return;
+        }
+        cb(null, hostname, net.isIP(hostname));
+        return;
+      }
+      dnsCb.lookup(hostname, { all: true }, (err, addresses) => {
+        if (err || !addresses || addresses.length === 0) {
+          cb(err || new Error('DNS resolution returned no addresses.'), '', undefined);
+          return;
+        }
+        if (addresses.some((a) => isPrivateIp(a.address))) {
+          cb(new Error('Blocked restricted IP address at connection time.'), '', undefined);
+          return;
+        }
+        const chosen = addresses[0];
+        cb(null, chosen.address, chosen.family);
+      });
+    };
+
+    const req = lib.request(
+      {
+        protocol: targetUrl.protocol,
+        hostname: rawHost,
+        port: targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80,
+        path: `${targetUrl.pathname}${targetUrl.search}`,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'TradeDesk-Server/1.0',
+        },
+        lookup: pinnedLookup as unknown as typeof dnsCb.lookup,
+        timeout: timeoutMs,
+      },
+      (resp) => {
+        const status = resp.statusCode || 0;
+        // Equivalent to fetch redirect: 'error'
+        if (status >= 300 && status < 400) {
+          resp.resume();
+          reject(new Error(`Upstream redirect rejected (HTTP ${status}).`));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        const MAX_BYTES = 2 * 1024 * 1024;
+        resp.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.length;
+          if (totalBytes > MAX_BYTES) {
+            req.destroy(new Error('Upstream response exceeded size limit.'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        resp.on('end', () => {
+          resolve({ status, body: Buffer.concat(chunks).toString('utf8') });
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error('Upstream feed request timed out.'));
+    });
+    req.on('error', (err) => reject(err));
+    req.end();
+  });
+}
 
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -652,64 +756,69 @@ app.get('/api/live/fx', async (_req: Request, res: Response) => {
   }
 });
 
-// Flattrade Oracle Cloud Feed proxy
+// Flattrade Oracle Cloud Feed proxy (no ?url= override; IP pinned at connection time; redirects rejected)
 app.get('/api/live/flattrade', async (req: Request, res: Response) => {
-  const overrideUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-  const targetUrl = overrideUrl || flattradeFeedUrl;
+  if (req.query.url !== undefined) {
+    res.status(400).json({
+      ok: false,
+      error: 'Query parameter ?url= override is disabled. Configure FLATTRADE_FEED_URL via authenticated admin endpoint.',
+    });
+    return;
+  }
+  const targetUrl = flattradeFeedUrl;
   if (!targetUrl) {
-    res.status(400).json({ error: 'No Flattrade feed URL configured yet.' });
+    res.status(400).json({ ok: false, error: 'No Flattrade feed URL configured yet.' });
     return;
   }
   const check = await validateExternalFeedUrl(targetUrl);
   if (!check.ok) {
-    res.status(400).json({ error: check.reason });
+    res.status(400).json({ ok: false, error: check.reason });
     return;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const upstream = await fetch(check.url.toString(), {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!upstream.ok) {
-      res.status(502).json({ error: `Feed returned HTTP ${upstream.status}` });
+    const upstream = await safeHttpGetJson(check.url, 6000);
+    if (upstream.status < 200 || upstream.status >= 300) {
+      res.status(502).json({ ok: false, error: `Feed returned HTTP ${upstream.status}` });
       return;
     }
-    const payload = await upstream.json();
+    const payload = JSON.parse(upstream.body);
     const normalized = normalizeFlattradePayload(payload);
     if (!Object.keys(normalized.ticks).length) {
-      res.status(422).json({ error: 'Feed connected, but no valid numeric ticks were found.' });
+      res.status(422).json({ ok: false, error: 'Feed connected, but no valid numeric ticks were found.' });
       return;
     }
     res.json({
+      ok: true,
       ...normalized,
       count: Object.keys(normalized.ticks).length,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to reach feed URL';
-    res.status(502).json({ error: `Could not connect to Flattrade feed: ${message}` });
-  } finally {
-    clearTimeout(timer);
+    res.status(502).json({ ok: false, error: `Could not connect to Flattrade feed: ${message}` });
   }
 });
 
-app.post('/api/live/flattrade/config', async (req: Request, res: Response) => {
-  const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
-  if (!url) {
-    flattradeFeedUrl = '';
-    res.json({ ok: true, configured: false });
-    return;
+app.post(
+  '/api/live/flattrade/config',
+  adminRateLimit,
+  requireAdminToken,
+  async (req: Request, res: Response) => {
+    const url = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!url) {
+      flattradeFeedUrl = '';
+      res.json({ ok: true, configured: false });
+      return;
+    }
+    const check = await validateExternalFeedUrl(url);
+    if (!check.ok) {
+      res.status(400).json({ ok: false, error: check.reason });
+      return;
+    }
+    flattradeFeedUrl = check.url.toString();
+    res.json({ ok: true, configured: true, host: check.url.host });
   }
-  const check = await validateExternalFeedUrl(url);
-  if (!check.ok) {
-    res.status(400).json({ error: check.reason });
-    return;
-  }
-  flattradeFeedUrl = check.url.toString();
-  res.json({ ok: true, configured: true, url: flattradeFeedUrl });
-});
+);
 
 // --- 14 F&O / MCX Symbols Live Quote & Intraday Bridge (namespaced MCX_*; no fallback spots) ---
 const FNO_YAHOO_DEFS: Array<{
@@ -1192,11 +1301,11 @@ app.get('/api/live/groww', async (_req: Request, res: Response) => {
 // --- Server-Side AI Trade Advisor Routes (@google/genai Interactions API) ---
 const AI_QUOTE_MAX_AGE_MS = 60_000;
 
-app.get('/api/ai/telemetry', (_req: Request, res: Response) => {
+app.get('/api/ai/telemetry', aiRateLimit, requireAuth, (_req: Request, res: Response) => {
   res.json(getAiTelemetry());
 });
 
-app.post('/api/ai/trade-plan', async (req: Request, res: Response) => {
+app.post('/api/ai/trade-plan', aiRateLimit, requireAuth, async (req: Request, res: Response) => {
   try {
     const body = req.body as Partial<TradePlanRequest> & {
       synthetic?: boolean;
@@ -1263,7 +1372,7 @@ app.post('/api/ai/trade-plan', async (req: Request, res: Response) => {
   }
 });
 
-app.post('/api/ai/market-scan', async (req: Request, res: Response) => {
+app.post('/api/ai/market-scan', aiRateLimit, requireAuth, async (req: Request, res: Response) => {
   try {
     if (req.body?.synthetic) {
       res.status(422).json({
@@ -1305,17 +1414,67 @@ app.post('/api/ai/market-scan', async (req: Request, res: Response) => {
   }
 });
 
-// --- Server-Side Bracket Safety Net ---
-app.post('/api/paper/sync', (req: Request, res: Response) => {
+// --- Server-Side Bracket Safety Net (scoped per authenticated user) ---
+app.post('/api/paper/sync', paperRateLimit, requireAuth, (req: Request, res: Response) => {
+  const userId = req.auth!.userId;
   const positions = Array.isArray(req.body?.positions)
     ? (req.body.positions as TrackedPosition[])
     : [];
-  const synced = syncTrackedPositions(positions);
+  const synced = syncTrackedPositions(userId, positions);
   res.json(synced);
 });
 
-app.get('/api/paper/status', (_req: Request, res: Response) => {
-  res.json(getSafetyNetStatus());
+app.get('/api/paper/status', paperRateLimit, requireAuth, (req: Request, res: Response) => {
+  res.json(getSafetyNetStatus(req.auth!.userId));
+});
+
+// --- Editable Dated Market Rules Config (Prompt 7) ---
+app.get('/api/config/rules', (_req: Request, res: Response) => {
+  try {
+    const loaded = loadEffectiveMarketRules();
+    res.json({
+      ok: true,
+      rules: loaded.rules,
+      defaults: loadDefaultMarketRules(),
+      hasOverride: loaded.hasOverride,
+      overridePath: loaded.overridePath,
+      staleness: loaded.staleness,
+      persistenceNotice: 'Hosting storage may reset; export and commit config/market-rules.json to keep changes.',
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to load market rules.' });
+  }
+});
+
+app.post('/api/config/rules', adminRateLimit, requireAdminToken, (req: Request, res: Response) => {
+  const saved = saveMarketRulesOverride(req.body);
+  if (!saved.ok) {
+    res.status(400).json({ ok: false, error: saved.error });
+    return;
+  }
+  const loaded = loadEffectiveMarketRules();
+  res.json({
+    ok: true,
+    rules: loaded.rules,
+    defaults: loadDefaultMarketRules(),
+    hasOverride: loaded.hasOverride,
+    overridePath: loaded.overridePath,
+    staleness: loaded.staleness,
+    persistenceNotice: 'Hosting storage may reset; export and commit config/market-rules.json to keep changes.',
+  });
+});
+
+app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, (_req: Request, res: Response) => {
+  clearMarketRulesOverride();
+  const loaded = loadEffectiveMarketRules();
+  res.json({
+    ok: true,
+    rules: loaded.rules,
+    defaults: loadDefaultMarketRules(),
+    hasOverride: loaded.hasOverride,
+    overridePath: loaded.overridePath,
+    staleness: loaded.staleness,
+  });
 });
 
 // --- Live Rate-Limited News & Economic Calendar ---

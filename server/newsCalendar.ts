@@ -2,6 +2,9 @@
 // Uses only hardcoded, allowlisted public RSS feeds with strict timeouts,
 // in-flight request coalescing, long TTL caching, and manual refresh cooldowns.
 
+import fs from 'node:fs';
+import path from 'node:path';
+
 export interface LiveNewsItem {
   id: string;
   title: string;
@@ -11,6 +14,7 @@ export interface LiveNewsItem {
   displayTime: string;
   tag: 'Market' | 'Policy' | 'Earnings' | 'Macro' | 'Commodity' | 'Global';
   sentiment: 'bull' | 'bear' | 'neutral';
+  sentimentMethod: 'keyword-based';
   category: 'india' | 'global' | 'policy';
 }
 
@@ -25,12 +29,14 @@ export interface LiveCalendarEvent {
   source: string;
   url: string;
   status: 'today' | 'upcoming' | 'past';
+  lastVerified?: string;
   live?: boolean;
 }
 
 export interface NewsPayload {
   ok: boolean;
   items: LiveNewsItem[];
+  sentimentMethod: 'keyword-based';
   sourceLabel: string;
   updatedAt: string;
   nextRefreshAt: string;
@@ -43,6 +49,8 @@ export interface CalendarPayload {
   ok: boolean;
   events: LiveCalendarEvent[];
   policyUpdates: LiveNewsItem[];
+  lastVerified: string | null;
+  staleWarning: string | null;
   sourceLabel: string;
   updatedAt: string;
   nextRefreshAt: string;
@@ -91,7 +99,14 @@ let newsCache: { items: LiveNewsItem[]; updatedAtMs: number; sourceLabel: string
 let newsInflight: Promise<NewsPayload> | null = null;
 let lastNewsManualAt = 0;
 
-let calCache: { events: LiveCalendarEvent[]; policyUpdates: LiveNewsItem[]; updatedAtMs: number; sourceLabel: string } | null = null;
+let calCache: {
+  events: LiveCalendarEvent[];
+  policyUpdates: LiveNewsItem[];
+  lastVerified: string | null;
+  staleWarning: string | null;
+  updatedAtMs: number;
+  sourceLabel: string;
+} | null = null;
 let calInflight: Promise<CalendarPayload> | null = null;
 let lastCalManualAt = 0;
 
@@ -127,21 +142,27 @@ function safeHttpsUrl(raw: string): string | null {
   }
 }
 
-function classifyHeadline(title: string, category: 'india' | 'global' | 'policy'): {
+export function classifyHeadline(title: string, category: 'india' | 'global' | 'policy'): {
   tag: LiveNewsItem['tag'];
   sentiment: LiveNewsItem['sentiment'];
+  sentimentMethod: 'keyword-based';
 } {
-  const t = title.toLowerCase();
+  const t = String(title || '').toLowerCase();
   let tag: LiveNewsItem['tag'] = category === 'policy' ? 'Policy' : category === 'global' ? 'Global' : 'Market';
-  if (/(rbi|fed|fomc|mpc|rate cut|rate hike|inflation|cpi|repo|monetary|policy)/.test(t)) tag = 'Policy';
-  else if (/(crude|gold|silver|brent|oil|copper|gas|mcx|bullion|commodity)/.test(t)) tag = 'Commodity';
-  else if (/(q[1-4]|earnings|profit|revenue|results|dividend|guidance|net loss|net profit)/.test(t)) tag = 'Earnings';
-  else if (/(gdp|iip|pmi|fiscal|tariff|trade deficit|rupee|usd|bond|yield|payroll|jobs)/.test(t)) tag = 'Macro';
+  // Use strict word boundaries so "report" != "repo" and "Federal Bank" != Federal Reserve ("fed")
+  const isPolicy =
+    /\b(rbi|fomc|mpc|rate\s+cut|rate\s+hike|inflation|cpi|repo|monetary\s+policy|policy\s+rate|central\s+bank|federal\s+reserve)\b/.test(t) ||
+    (/\bfed\b/.test(t) && !/\bfederal\s+bank\b/.test(t));
+  if (isPolicy) tag = 'Policy';
+  else if (/\b(crude|gold|silver|brent|oil|copper|gas|mcx|bullion|commodity|commodities)\b/.test(t)) tag = 'Commodity';
+  else if (/\b(q[1-4]|earnings|profit|revenue|results|dividend|guidance|net\s+loss|net\s+profit)\b/.test(t)) tag = 'Earnings';
+  else if (/\b(gdp|iip|pmi|fiscal|tariff|tariffs|trade\s+deficit|rupee|usd|bond|yield|yields|payroll|payrolls|jobs)\b/.test(t)) tag = 'Macro';
 
-  const bullScore = (t.match(/\b(rally|rallies|surge|surges|jump|jumps|gain|gains|soar|soars|rise|rises|record high|bullish|breakout|beat|beats|upgrade|inflows|rate cut|rebound|recovers?)\b/g) || []).length;
-  const bearScore = (t.match(/\b(fall|falls|drop|drops|slump|slumps|plunge|plunges|crash|tumble|tumbles|dip|dips|slide|slides|bearish|sell-?off|loss|losses|miss|misses|downgrade|outflows|war|tension|deficit|hike)\b/g) || []).length;
+  const bullScore = (t.match(/\b(rally|rallies|surge|surges|jump|jumps|gain|gains|soar|soars|rise|rises|record\s+high|bullish|breakout|beat|beats|upgrade|inflows|rate\s+cut|rebound|recovers?)\b/g) || []).length;
+  // Do not count "loss" when preceded by "profit after"
+  const bearScore = (t.match(/\b(fall|falls|drop|drops|slump|slumps|plunge|plunges|crash|tumble|tumbles|dip|dips|slide|slides|bearish|sell-?off|miss|misses|downgrade|outflows|war|tension|deficit|hike)\b|(?<!profit\s+after\s+)\bloss(?:es)?\b/g) || []).length;
   const sentiment: LiveNewsItem['sentiment'] = bullScore > bearScore ? 'bull' : bearScore > bullScore ? 'bear' : 'neutral';
-  return { tag, sentiment };
+  return { tag, sentiment, sentimentMethod: 'keyword-based' };
 }
 
 function formatDisplayTime(iso: string): string {
@@ -181,7 +202,7 @@ function parseRssXml(xml: string, source: string, category: 'india' | 'global' |
       ? new Date(parsedMs).toISOString()
       : new Date().toISOString();
 
-    const { tag, sentiment } = classifyHeadline(title, category);
+    const { tag, sentiment, sentimentMethod } = classifyHeadline(title, category);
     items.push({
       id: `${source}:${url}`.slice(0, 180),
       title: title.slice(0, 180),
@@ -191,6 +212,7 @@ function parseRssXml(xml: string, source: string, category: 'india' | 'global' |
       displayTime: formatDisplayTime(publishedAt),
       tag,
       sentiment,
+      sentimentMethod,
       category,
     });
   }
@@ -234,42 +256,92 @@ function dedupeAndSortNews(list: LiveNewsItem[], maxItems = 36): LiveNewsItem[] 
   return out;
 }
 
-function buildVerifiedMacroCalendar(): LiveCalendarEvent[] {
-  const today = todayIstIso();
-  const raw: Array<Omit<LiveCalendarEvent, 'id' | 'status'>> = [
-    // Verified 2026 Federal Reserve FOMC & RBI MPC dates (plus recurring monthly India/US macro & expiry events)
-    { date: '2026-01-27', endDate: '2026-01-28', title: 'US FOMC Policy Meeting', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-02-04', endDate: '2026-02-06', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-03-17', endDate: '2026-03-18', title: 'US FOMC Policy Meeting (SEP)', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-04-06', endDate: '2026-04-08', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-04-28', endDate: '2026-04-29', title: 'US FOMC Policy Meeting', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-06-03', endDate: '2026-06-05', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-06-16', endDate: '2026-06-17', title: 'US FOMC Policy Meeting (SEP)', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-07-28', endDate: '2026-07-29', title: 'US FOMC Policy Meeting', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-08-05', endDate: '2026-08-07', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-09-15', endDate: '2026-09-16', title: 'US FOMC Policy Meeting (SEP)', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-10-05', endDate: '2026-10-07', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-10-27', endDate: '2026-10-28', title: 'US FOMC Policy Meeting', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2026-12-02', endDate: '2026-12-04', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2026-12-08', endDate: '2026-12-09', title: 'US FOMC Policy Meeting (SEP)', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    // Early 2027 scheduled macro/policy checkpoints
-    { date: '2027-01-12', title: 'India CPI Inflation & IIP Release (est.)', region: 'INDIA', impact: 'HIGH', kind: 'Macro', source: 'MoSPI', url: 'https://www.mospi.gov.in/' },
-    { date: '2027-01-13', title: 'US CPI Inflation Release (est.)', region: 'US', impact: 'HIGH', kind: 'Macro', source: 'BLS', url: 'https://www.bls.gov/cpi/' },
-    { date: '2027-01-26', endDate: '2027-01-27', title: 'US FOMC Policy Meeting (Q1 2027)', region: 'US', impact: 'HIGH', kind: 'Central Bank', source: 'Federal Reserve', url: 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm' },
-    { date: '2027-02-01', title: 'India Union Budget FY27-28 Presentation', region: 'INDIA', impact: 'HIGH', kind: 'Macro', source: 'Ministry of Finance', url: 'https://www.indiabudget.gov.in/' },
-    { date: '2027-02-03', endDate: '2027-02-05', title: 'RBI Monetary Policy Committee (MPC)', region: 'INDIA', impact: 'HIGH', kind: 'Central Bank', source: 'RBI', url: 'https://rbi.org.in/' },
-    { date: '2027-02-26', title: 'India Q3 FY27 GDP Release (est.)', region: 'INDIA', impact: 'HIGH', kind: 'Macro', source: 'MoSPI', url: 'https://www.mospi.gov.in/' },
-  ];
+const CALENDAR_CONFIG_PATH = path.resolve(process.cwd(), 'config/calendar-events.json');
+const CALENDAR_STALE_DAYS = 30;
 
-  // Auto-add the next 2 NSE monthly F&O expiry dates (last Tuesday of month)
+interface CalendarFileShape {
+  lastVerified?: string;
+  exchangeHolidays?: Array<{ date: string; name: string; exchange?: string }>;
+  events?: Array<{
+    date: string;
+    endDate?: string;
+    title: string;
+    region: 'INDIA' | 'US' | 'GLOBAL';
+    impact: 'HIGH' | 'MEDIUM';
+    kind: 'Central Bank' | 'Macro' | 'Expiry';
+    source: string;
+    url: string;
+    lastVerified?: string;
+  }>;
+}
+
+function shiftToPrevTradingDay(iso: string, holidays: Set<string>): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  if (!Number.isFinite(d.getTime())) return iso;
+  let guard = 0;
+  while (guard < 10) {
+    const cur = d.toISOString().slice(0, 10);
+    const wd = d.getUTCDay();
+    if (wd !== 0 && wd !== 6 && !holidays.has(cur)) return cur;
+    d.setUTCDate(d.getUTCDate() - 1);
+    guard++;
+  }
+  return d.toISOString().slice(0, 10);
+}
+
+function loadCalendarFromConfig(): {
+  events: LiveCalendarEvent[];
+  lastVerified: string | null;
+  staleWarning: string | null;
+} {
+  const today = todayIstIso();
+  let cfg: CalendarFileShape = {};
+  try {
+    if (fs.existsSync(CALENDAR_CONFIG_PATH)) {
+      cfg = JSON.parse(fs.readFileSync(CALENDAR_CONFIG_PATH, 'utf8')) as CalendarFileShape;
+    }
+  } catch {
+    cfg = {};
+  }
+
+  const holidaySet = new Set(
+    (Array.isArray(cfg.exchangeHolidays) ? cfg.exchangeHolidays : [])
+      .map((h) => String(h.date || '').trim())
+      .filter(Boolean)
+  );
+  const lastVerified = typeof cfg.lastVerified === 'string' ? cfg.lastVerified : null;
+  let staleWarning: string | null = null;
+  if (!lastVerified) {
+    staleWarning = 'Calendar file config/calendar-events.json is missing lastVerified date.';
+  } else {
+    const ageDays = Math.floor((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${lastVerified}T00:00:00Z`)) / 86_400_000);
+    if (Number.isFinite(ageDays) && ageDays > CALENDAR_STALE_DAYS) {
+      staleWarning = `Calendar file was last verified ${ageDays} days ago (${lastVerified}). Verify RBI/FOMC/macro dates against official sources.`;
+    }
+  }
+
+  const raw: Array<Omit<LiveCalendarEvent, 'id' | 'status'>> = (Array.isArray(cfg.events) ? cfg.events : []).map((e) => ({
+    date: e.date,
+    endDate: e.endDate,
+    title: e.title,
+    region: e.region,
+    impact: e.impact,
+    kind: e.kind,
+    source: e.source || 'unverified',
+    url: e.url || 'https://www.nseindia.com/',
+    lastVerified: e.lastVerified || lastVerified || undefined,
+  }));
+
+  // Auto-add the next 3 NSE monthly F&O expiry dates (last Tuesday of month, shifted backwards for exchange holidays)
   const addLastTuesday = (year: number, monthIdx: number) => {
     const d = new Date(Date.UTC(year, monthIdx + 1, 0));
     while (d.getUTCDay() !== 2) d.setUTCDate(d.getUTCDate() - 1);
-    const iso = d.toISOString().slice(0, 10);
+    const rawIso = d.toISOString().slice(0, 10);
+    const iso = shiftToPrevTradingDay(rawIso, holidaySet);
     if (iso >= today) {
       raw.push({
         date: iso,
-        title: 'NSE Monthly F&O Expiry (NIFTY / Stock F&O)',
+        title: iso !== rawIso ? `NSE Monthly F&O Expiry (shifted from ${rawIso} holiday)` : 'NSE Monthly F&O Expiry (NIFTY / Stock F&O)',
         region: 'INDIA',
         impact: 'MEDIUM',
         kind: 'Expiry',
@@ -283,15 +355,16 @@ function buildVerifiedMacroCalendar(): LiveCalendarEvent[] {
   addLastTuesday(nowIst.getUTCFullYear(), nowIst.getUTCMonth() + 1);
   addLastTuesday(nowIst.getUTCFullYear(), nowIst.getUTCMonth() + 2);
 
-  // Add upcoming Tuesday weekly NIFTY expiry
+  // Add upcoming Tuesday weekly NIFTY expiry (shifted backwards for exchange holidays)
   const nextTue = new Date(Date.UTC(nowIst.getUTCFullYear(), nowIst.getUTCMonth(), nowIst.getUTCDate()));
   const deltaTue = (2 - nextTue.getUTCDay() + 7) % 7;
   nextTue.setUTCDate(nextTue.getUTCDate() + deltaTue);
-  const nextTueIso = nextTue.toISOString().slice(0, 10);
+  const rawTueIso = nextTue.toISOString().slice(0, 10);
+  const nextTueIso = shiftToPrevTradingDay(rawTueIso, holidaySet);
   if (!raw.some((e) => e.date === nextTueIso && e.kind === 'Expiry')) {
     raw.push({
       date: nextTueIso,
-      title: 'NIFTY Weekly Options Expiry',
+      title: nextTueIso !== rawTueIso ? `NIFTY Weekly Options Expiry (shifted from ${rawTueIso} holiday)` : 'NIFTY Weekly Options Expiry',
       region: 'INDIA',
       impact: 'MEDIUM',
       kind: 'Expiry',
@@ -300,7 +373,7 @@ function buildVerifiedMacroCalendar(): LiveCalendarEvent[] {
     });
   }
 
-  return raw
+  const events = raw
     .map((e, idx) => {
       const end = e.endDate || e.date;
       const status: LiveCalendarEvent['status'] =
@@ -312,6 +385,8 @@ function buildVerifiedMacroCalendar(): LiveCalendarEvent[] {
       };
     })
     .sort((a, b) => a.date.localeCompare(b.date));
+
+  return { events, lastVerified, staleWarning };
 }
 
 export async function getLiveNews(force = false): Promise<NewsPayload> {
@@ -324,6 +399,7 @@ export async function getLiveNews(force = false): Promise<NewsPayload> {
     return {
       ok: newsCache.items.length > 0,
       items: newsCache.items,
+      sentimentMethod: 'keyword-based',
       sourceLabel: newsCache.sourceLabel,
       updatedAt: new Date(newsCache.updatedAtMs).toISOString(),
       nextRefreshAt: new Date(newsCache.updatedAtMs + NEWS_TTL_MS).toISOString(),
@@ -363,6 +439,7 @@ export async function getLiveNews(force = false): Promise<NewsPayload> {
       return {
         ok: newsCache.items.length > 0,
         items: newsCache.items,
+        sentimentMethod: 'keyword-based',
         sourceLabel: newsCache.sourceLabel,
         updatedAt: new Date(newsCache.updatedAtMs).toISOString(),
         nextRefreshAt: new Date(newsCache.updatedAtMs + NEWS_TTL_MS).toISOString(),
@@ -389,6 +466,8 @@ export async function getLiveCalendar(force = false): Promise<CalendarPayload> {
       ok: true,
       events: calCache.events,
       policyUpdates: calCache.policyUpdates,
+      lastVerified: calCache.lastVerified,
+      staleWarning: calCache.staleWarning,
       sourceLabel: calCache.sourceLabel,
       updatedAt: new Date(calCache.updatedAtMs).toISOString(),
       nextRefreshAt: new Date(calCache.updatedAtMs + CAL_TTL_MS).toISOString(),
@@ -414,21 +493,25 @@ export async function getLiveCalendar(force = false): Promise<CalendarPayload> {
           activeSources.push(POLICY_FEEDS[idx].source);
         }
       });
-      const events = buildVerifiedMacroCalendar();
+      const loaded = loadCalendarFromConfig();
       const policyUpdates = dedupeAndSortNews(policyRaw, 12);
       const updatedAtMs = Date.now();
       calCache = {
-        events,
+        events: loaded.events,
         policyUpdates,
+        lastVerified: loaded.lastVerified,
+        staleWarning: loaded.staleWarning,
         updatedAtMs,
         sourceLabel: activeSources.length
-          ? `FOMC / RBI Calendar + Live RSS (${activeSources.join(', ')})`
-          : 'FOMC / RBI / NSE Schedule',
+          ? `config/calendar-events.json + Live RSS (${activeSources.join(', ')})`
+          : 'config/calendar-events.json (unverified schedule)',
       };
       return {
         ok: true,
-        events,
+        events: loaded.events,
         policyUpdates,
+        lastVerified: loaded.lastVerified,
+        staleWarning: loaded.staleWarning,
         sourceLabel: calCache.sourceLabel,
         updatedAt: new Date(updatedAtMs).toISOString(),
         nextRefreshAt: new Date(updatedAtMs + CAL_TTL_MS).toISOString(),

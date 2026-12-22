@@ -27,7 +27,10 @@ import {
 } from 'lucide-react';
 import { FeedMode, LiveFeedModal } from './components/LiveFeedModal';
 import { PaperTraderView } from './components/PaperTraderView';
+import { MarketRulesView } from './components/MarketRulesView';
 import { PositionSizeModal } from './components/PositionSizeModal';
+import { fetchAndApplyMarketRules } from './lib/marketRulesClient';
+import { DataQualityBadge, deriveDataQualityLevel } from './components/DataQualityBadge';
 import { FnoHubView } from './components/fno/FnoHubView';
 import { PositionRail } from './components/fno/PositionRail';
 import { ServiceStatusLeds } from './components/ServiceStatusLeds';
@@ -108,6 +111,7 @@ const NAV_GROUPS: Array<{
     items: [
       { id: 'research', label: 'Research', icon: TrendingUp },
       { id: 'data', label: 'Data & Reports', icon: Database },
+      { id: 'rules', label: 'Market Rules', icon: Calculator },
       { id: 'help', label: 'Help', icon: HelpCircle },
     ],
   },
@@ -239,9 +243,7 @@ export default function App() {
       setRefreshing(true);
       try {
         if (mode === 'flattrade') {
-          const targetUrl = (urlOverride ?? flattradeUrl).trim();
-          const qs = targetUrl ? `?url=${encodeURIComponent(targetUrl)}` : '';
-          const resp = await fetch(`/api/live/flattrade${qs}`, { cache: 'no-store' });
+          const resp = await fetch('/api/live/flattrade', { cache: 'no-store' });
           const data = await resp.json();
           if (!resp.ok) {
             throw new Error(data.error || `Flattrade feed returned HTTP ${resp.status}`);
@@ -431,6 +433,11 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
+  // Load dated market rules once on startup
+  useEffect(() => {
+    fetchAndApplyMarketRules().catch(() => {});
+  }, []);
+
   // Poll live GIFT NIFTY quote every 30s when tab is visible
   useEffect(() => {
     let cancelled = false;
@@ -520,26 +527,28 @@ export default function App() {
 
   const handleNav = (pageId: string) => {
     setMobileMenuOpen(false);
-    if (pageId === 'fnodesk') {
-      setActivePage('fnodesk');
+    if (pageId === 'fnodesk' || pageId === 'rules') {
+      setActivePage(pageId);
       setActiveArg(null);
       return;
     }
     window.TD?.app?.go(pageId);
   };
 
-  const handleSwitchFeedMode = async (mode: FeedMode, customUrl?: string) => {
+  const handleSwitchFeedMode = async (mode: FeedMode, customUrl?: string, adminToken?: string) => {
     if (mode === 'flattrade' && customUrl) {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (adminToken?.trim()) headers['X-Admin-Token'] = adminToken.trim();
       const cfgResp = await fetch('/api/live/flattrade/config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ url: customUrl }),
       });
       const cfg = await cfgResp.json();
       if (!cfgResp.ok) {
-        throw new Error(cfg.error || 'Invalid feed URL');
+        throw new Error(cfg.error || 'Invalid feed URL or unauthorized admin token');
       }
-      await fetchLiveUpdates('flattrade', customUrl, { reroute: true, force: true, notify: true });
+      await fetchLiveUpdates('flattrade', undefined, { reroute: true, force: true, notify: true });
       setFlattradeUrl(customUrl);
       localStorage.setItem(STORAGE_FT_URL, customUrl);
       setFeedMode('flattrade');
@@ -997,6 +1006,11 @@ export default function App() {
                     </button>
                   </span>
                 )}
+                <DataQualityBadge
+                  source={isLive ? activeSource : `EOD ${asofDate}`}
+                  timestamp={lastUpdateAt}
+                  level={deriveDataQualityLevel(feedMode, lastUpdateAt, true)}
+                />
                 <span>{isLive ? `${activeSource} (${liveCount}/${totalSymbols} live)` : `EOD ${asofDate}`}</span>
                 <span aria-hidden="true">·</span>
                 <span>{lastUpdateFormatted}</span>
@@ -1075,11 +1089,14 @@ export default function App() {
             />
           )}
 
+          {/* React-owned Market Rules Config View */}
+          {ready && activePage === 'rules' && <MarketRulesView />}
+
           {/* Engine Mount Point (all 15 modules render here cleanly) */}
           <div
             ref={viewRef}
             id="view"
-            className={`td-view max-w-[1540px] mx-auto ${ready && activePage !== 'paper' && activePage !== 'fnodesk' ? 'block' : 'hidden'}`}
+            className={`td-view max-w-[1540px] mx-auto ${ready && activePage !== 'paper' && activePage !== 'fnodesk' && activePage !== 'rules' ? 'block' : 'hidden'}`}
           />
         </main>
       </div>

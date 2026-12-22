@@ -14,6 +14,7 @@ import {
 } from '../../lib/fnoCore';
 import type { PaperOrderDraft } from '../../context/PaperContext';
 import { exportCsv, exportJson, exportTextReport } from '../../lib/exportUtils';
+import { getAuthHeaders } from '../../lib/authClient';
 
 interface AiTelemetry {
   configured: boolean;
@@ -43,6 +44,7 @@ interface TradePlan {
   rationale: string[];
   riskWarnings: string[];
   modelUsed: string;
+  estimateLabel?: string;
   cached?: boolean;
   fastPath?: boolean;
 }
@@ -93,7 +95,8 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
 
   const fetchTelemetry = async () => {
     try {
-      const resp = await fetch('/api/ai/telemetry');
+      const headers = await getAuthHeaders();
+      const resp = await fetch('/api/ai/telemetry', { headers });
       if (resp.ok) setTelemetry(await resp.json());
     } catch {
       // ignore
@@ -123,9 +126,10 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
     setLoadingPlan(true);
     setError(null);
     try {
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/ai/trade-plan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           symbol: chain.symbol,
           spot: chain.spot,
@@ -208,9 +212,10 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
         throw new Error('No fresh live quotes (<=60s in market hours) available for AI market scan.');
       }
 
+      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const resp = await fetch('/api/ai/market-scan', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ items, synthetic: false }),
       });
       const data = await resp.json();
@@ -373,19 +378,19 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
               <div className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5 truncate">{plan.suggestedStrike}</div>
             </div>
             <div className="rounded border border-slate-200 dark:border-[#23314c] p-2">
-              <div className="text-[10px] font-sans text-slate-500">Entry</div>
+              <div className="text-[10px] font-sans text-slate-500">Entry (locked LTP)</div>
               <div className="font-semibold mt-0.5">₹{formatOptPx(plan.entryPrice)}</div>
             </div>
             <div className="rounded border border-slate-200 dark:border-[#23314c] p-2">
-              <div className="text-[10px] font-sans text-slate-500">Stop-Loss</div>
+              <div className="text-[10px] font-sans text-slate-500">Stop-Loss ({plan.estimateLabel || 'model estimate'})</div>
               <div className="font-semibold text-rose-600 dark:text-rose-400 mt-0.5">{plan.stopLoss > 0 ? `₹${formatOptPx(plan.stopLoss)}` : '–'}</div>
             </div>
             <div className="rounded border border-slate-200 dark:border-[#23314c] p-2">
-              <div className="text-[10px] font-sans text-slate-500">Target</div>
+              <div className="text-[10px] font-sans text-slate-500">Target ({plan.estimateLabel || 'model estimate'})</div>
               <div className="font-semibold text-emerald-600 dark:text-emerald-400 mt-0.5">{plan.targetPrice > 0 ? `₹${formatOptPx(plan.targetPrice)}` : '–'}</div>
             </div>
             <div className="rounded border border-slate-200 dark:border-[#23314c] p-2">
-              <div className="text-[10px] font-sans text-slate-500">R:R Ratio</div>
+              <div className="text-[10px] font-sans text-slate-500">R:R ({plan.estimateLabel || 'model estimate'})</div>
               <div className="font-semibold text-amber-600 dark:text-amber-400 mt-0.5">{plan.riskReward > 0 ? `${plan.riskReward} : 1` : '–'}</div>
             </div>
           </div>
