@@ -711,37 +711,37 @@ app.post('/api/live/flattrade/config', async (req: Request, res: Response) => {
   res.json({ ok: true, configured: true, url: flattradeFeedUrl });
 });
 
-// --- 14 F&O / MCX Symbols Live Quote & Intraday Bridge (Yahoo + INR unit scaling) ---
+// --- 14 F&O / MCX Symbols Live Quote & Intraday Bridge (namespaced MCX_*; no fallback spots) ---
 const FNO_YAHOO_DEFS: Array<{
   id: string;
   yahoo: string;
-  tdId: string;
+  tdId: string; // empty for MCX so they NEVER touch global USD series (GOLD, SILVER, COPPER, etc.)
+  marketGroup: 'INDEX' | 'MCX';
   scaleUsdInr?: boolean;
   unitFactor?: number;
-  fallbackSpot: number;
 }> = [
-  { id: 'NIFTY', yahoo: '^NSEI', tdId: 'NIFTY50', fallbackSpot: 24500 },
-  { id: 'BANKNIFTY', yahoo: '^NSEBANK', tdId: 'NIFTYBANK', fallbackSpot: 52200 },
-  { id: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', tdId: 'NIFTYBANK', fallbackSpot: 23800 },
-  { id: 'SENSEX', yahoo: '^BSESN', tdId: 'SENSEX', fallbackSpot: 80800 },
-  { id: 'CRUDEOIL', yahoo: 'CL=F', tdId: 'WTI', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 6050 },
-  { id: 'CRUDEOILM', yahoo: 'CL=F', tdId: 'WTI', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 6050 },
-  { id: 'NATURALGAS', yahoo: 'NG=F', tdId: 'NATGAS', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 268 },
-  { id: 'NATGASMINI', yahoo: 'NG=F', tdId: 'NATGAS', scaleUsdInr: true, unitFactor: 1, fallbackSpot: 268 },
-  { id: 'GOLD', yahoo: 'GC=F', tdId: 'GOLD', scaleUsdInr: true, unitFactor: 0.321507, fallbackSpot: 77400 },
-  { id: 'GOLDM', yahoo: 'GC=F', tdId: 'GOLD', scaleUsdInr: true, unitFactor: 0.321507, fallbackSpot: 77400 },
-  { id: 'SILVER', yahoo: 'SI=F', tdId: 'SILVER', scaleUsdInr: true, unitFactor: 32.1507, fallbackSpot: 91200 },
-  { id: 'SILVERM', yahoo: 'SI=F', tdId: 'SILVER', scaleUsdInr: true, unitFactor: 32.1507, fallbackSpot: 91200 },
-  { id: 'COPPER', yahoo: 'HG=F', tdId: 'COPPER', scaleUsdInr: true, unitFactor: 2.20462, fallbackSpot: 832 },
-  { id: 'ZINC', yahoo: 'HG=F', tdId: 'COPPER', scaleUsdInr: true, unitFactor: 0.725, fallbackSpot: 274 },
+  { id: 'NIFTY', yahoo: '^NSEI', tdId: 'NIFTY50', marketGroup: 'INDEX' },
+  { id: 'BANKNIFTY', yahoo: '^NSEBANK', tdId: 'NIFTYBANK', marketGroup: 'INDEX' },
+  { id: 'FINNIFTY', yahoo: 'NIFTY_FIN_SERVICE.NS', tdId: '', marketGroup: 'INDEX' },
+  { id: 'SENSEX', yahoo: '^BSESN', tdId: 'SENSEX', marketGroup: 'INDEX' },
+  { id: 'MCX_CRUDEOIL', yahoo: 'CL=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 1 },
+  { id: 'MCX_CRUDEOILM', yahoo: 'CL=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 1 },
+  { id: 'MCX_NATURALGAS', yahoo: 'NG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 1 },
+  { id: 'MCX_NATGASMINI', yahoo: 'NG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 1 },
+  { id: 'MCX_GOLD', yahoo: 'GC=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 0.321507 },
+  { id: 'MCX_GOLDM', yahoo: 'GC=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 0.321507 },
+  { id: 'MCX_SILVER', yahoo: 'SI=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 32.1507 },
+  { id: 'MCX_SILVERM', yahoo: 'SI=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 32.1507 },
+  { id: 'MCX_COPPER', yahoo: 'HG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 2.20462 },
+  { id: 'MCX_ZINC', yahoo: 'HG=F', tdId: '', marketGroup: 'MCX', scaleUsdInr: true, unitFactor: 0.725 },
 ];
 
 const fnoQuoteCache = new Map<string, { tick: NormalizedTick; fetchedAt: number }>();
 
-function getUsdInrRate(): number {
+function getUsdInrRate(): number | null {
   const cached = quoteCache.get('USDINR')?.tick?.ltp;
   if (cached && cached > 60 && cached < 120) return cached;
-  return 85.2;
+  return null;
 }
 
 app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
@@ -750,12 +750,27 @@ app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
   const now = Date.now();
   const usdInr = getUsdInrRate();
 
-  // Default to live Groww 14-symbol feed (with automatic per-symbol Yahoo parity fallback)
+  if (mode === 'sample') {
+    res.json({
+      ok: false,
+      synthetic: true,
+      source: 'SAMPLE Mode',
+      reason: 'Sample simulation mode does not return live market quotes.',
+      usdInr,
+      liveCount: 0,
+      updatedAt: new Date().toISOString(),
+      quotes: {},
+    });
+    return;
+  }
+
+  // Default to live Groww 14-symbol feed (never fabricates fallback prices)
   if (mode === 'groww') {
     try {
       const groww = await getAll14GrowwQuotes(force);
       if (groww.ok && groww.liveCount > 0) {
         for (const [id, q] of Object.entries(groww.quotes)) {
+          // Only store under namespaced ID (e.g. MCX_GOLD), never global GOLD/SILVER/COPPER
           quoteCache.set(id, {
             tick: { ltp: q.ltp, prev: q.prev, chg: q.chg, pct: q.pct, t: q.t },
             fetchedAt: now,
@@ -763,6 +778,7 @@ app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
         }
         res.json({
           ok: true,
+          synthetic: false,
           source: groww.source,
           usdInr,
           liveCount: groww.liveCount,
@@ -795,16 +811,18 @@ app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
       if (tk) {
         fnoQuoteCache.set(cacheKey, { tick: tk, fetchedAt: now });
         rawByTicker.set(ticker, tk);
-      } else if (hit) {
-        rawByTicker.set(ticker, hit.tick);
       }
     })
   );
 
   for (const def of FNO_YAHOO_DEFS) {
-    const raw = rawByTicker.get(def.yahoo) || quoteCache.get(def.tdId)?.tick;
+    // Only use tdId cache for INDEX symbols; MCX has tdId: '' so it never reads global USD series
+    const raw =
+      rawByTicker.get(def.yahoo) ||
+      (def.marketGroup === 'INDEX' && def.tdId ? quoteCache.get(def.tdId)?.tick : undefined);
+    if (def.scaleUsdInr && usdInr === null) continue;
     if (raw && Number.isFinite(raw.ltp) && raw.ltp > 0) {
-      const mult = def.scaleUsdInr ? usdInr * (def.unitFactor || 1) : 1;
+      const mult = def.scaleUsdInr ? (usdInr as number) * (def.unitFactor || 1) : 1;
       const ltp = Number((raw.ltp * mult).toFixed(2));
       const prev = raw.prev ? Number((raw.prev * mult).toFixed(2)) : ltp;
       out[def.id] = {
@@ -818,23 +836,29 @@ app.get('/api/live/fno-quotes', async (req: Request, res: Response) => {
         v: raw.v,
         t: raw.t || now,
       };
-      // Store scaled value for server-side bracket safety net
       quoteCache.set(def.id, { tick: out[def.id], fetchedAt: now });
       liveHits++;
-    } else {
-      out[def.id] = {
-        ltp: def.fallbackSpot,
-        prev: def.fallbackSpot,
-        chg: 0,
-        pct: 0,
-        t: now,
-      };
     }
+  }
+
+  if (liveHits === 0) {
+    res.json({
+      ok: false,
+      synthetic: false,
+      source: 'Unavailable',
+      reason: 'All external feeds unavailable; no live quotes returned.',
+      usdInr,
+      liveCount: 0,
+      updatedAt: new Date().toISOString(),
+      quotes: {},
+    });
+    return;
   }
 
   res.json({
     ok: true,
-    source: liveHits > 0 ? 'Yahoo Alternate' : 'Sample Fallback',
+    synthetic: false,
+    source: 'Yahoo Alternate',
     usdInr,
     liveCount: liveHits,
     updatedAt: new Date().toISOString(),
@@ -861,37 +885,44 @@ app.get('/api/expiries', async (req: Request, res: Response) => {
     const data = await getExpiries(symbol, mode, forceFresh);
     res.json({ ok: true, ...data });
   } catch (err) {
-    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load expiries' });
+    const reason = err instanceof Error ? err.message : 'Failed to load expiries';
+    res.status(502).json({ ok: false, reason, error: reason });
   }
 });
 
 app.get('/api/option-chain', async (req: Request, res: Response) => {
   const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
   if (!resolveAllowedSymbol(symbol)) {
-    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    const reason = `Unsupported symbol: ${symbol}`;
+    res.status(400).json({ ok: false, reason, error: reason });
     return;
   }
-  trackPollerSymbol(symbol);
   const mode = parseMode(req.query.mode);
+  if (mode !== 'sample') trackPollerSymbol(symbol);
   const expiry = typeof req.query.expiry === 'string' ? req.query.expiry : undefined;
   const count = req.query.count ? Number(req.query.count) : 10;
   const forceFresh = req.query.forceFresh === '1' || req.query.forceFresh === 'true';
   try {
     const chain = await getOptionChain(symbol, { expiry, count, mode, forceFresh });
-    quoteCache.set(chain.symbol, {
-      tick: { ltp: chain.spot, prev: chain.spotPrevClose, chg: chain.dayChg, pct: chain.dayChgPct, t: Date.now() },
-      fetchedAt: Date.now(),
-    });
+    if (!chain.synthetic && chain.spot > 0) {
+      const ts = Date.now();
+      quoteCache.set(chain.symbol, {
+        tick: { ltp: chain.spot, prev: chain.spotPrevClose, chg: chain.dayChg, pct: chain.dayChgPct, t: ts },
+        fetchedAt: ts,
+      });
+    }
     res.json({ ok: true, ...chain });
   } catch (err) {
-    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load option chain' });
+    const reason = err instanceof Error ? err.message : 'Failed to load option chain';
+    res.status(502).json({ ok: false, reason, error: reason });
   }
 });
 
 app.get('/api/candles', async (req: Request, res: Response) => {
   const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
   if (!resolveAllowedSymbol(symbol)) {
-    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    const reason = `Unsupported symbol: ${symbol}`;
+    res.status(400).json({ ok: false, reason, error: reason });
     return;
   }
   const mode = parseMode(req.query.mode);
@@ -916,9 +947,19 @@ app.get('/api/candles', async (req: Request, res: Response) => {
       type,
       forceFresh,
     });
-    res.json({ ok: out.candles.length > 0, ...out });
+    const ok = out.candles.length > 0 && !out.synthetic;
+    res.json({
+      ok,
+      ...out,
+      ...(out.synthetic
+        ? { reason: 'Sample mode does not return live candle data.' }
+        : out.candles.length === 0
+        ? { reason: 'No live candle bars returned.' }
+        : {}),
+    });
   } catch (err) {
-    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to load candles' });
+    const reason = err instanceof Error ? err.message : 'Failed to load candles';
+    res.status(502).json({ ok: false, reason, error: reason, candles: [] });
   }
 });
 
@@ -926,7 +967,8 @@ app.get('/api/candles', async (req: Request, res: Response) => {
 app.get('/api/live/contract-quote', async (req: Request, res: Response) => {
   const symbol = String(req.query.symbol || 'NIFTY').trim().toUpperCase();
   if (!resolveAllowedSymbol(symbol)) {
-    res.status(400).json({ ok: false, error: `Unsupported symbol: ${symbol}` });
+    const reason = `Unsupported symbol: ${symbol}`;
+    res.status(400).json({ ok: false, reason, error: reason });
     return;
   }
   const typeRaw = String(req.query.type || '').toUpperCase();
@@ -941,7 +983,8 @@ app.get('/api/live/contract-quote', async (req: Request, res: Response) => {
     });
     res.json(q);
   } catch (err) {
-    res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Quote refresh failed' });
+    const reason = err instanceof Error ? err.message : 'Quote refresh failed';
+    res.status(502).json({ ok: false, reason, error: reason });
   }
 });
 
@@ -1005,7 +1048,31 @@ app.get('/api/live/intraday', async (req: Request, res: Response) => {
       // fall through to Yahoo chart fallback below
     }
   }
-  const def = FNO_YAHOO_DEFS.find((d) => d.id === sym) || FNO_YAHOO_DEFS[0];
+  if (mode === 'sample') {
+    res.json({
+      ok: false,
+      synthetic: true,
+      candles: [],
+      source: 'SAMPLE Mode',
+      reason: 'Sample simulation mode does not return live intraday candles.',
+    });
+    return;
+  }
+  const def = FNO_YAHOO_DEFS.find((d) => d.id === sym);
+  if (!def) {
+    res.status(400).json({ ok: false, candles: [], source: 'Unavailable', reason: `Unsupported symbol: ${sym}` });
+    return;
+  }
+  const usdInr = def.scaleUsdInr ? getUsdInrRate() : 1;
+  if (def.scaleUsdInr && usdInr === null) {
+    res.json({
+      ok: false,
+      candles: [],
+      source: 'Unavailable',
+      reason: 'Live USD/INR rate unavailable for MCX parity conversion.',
+    });
+    return;
+  }
   const intervalMap: Record<string, { interval: string; range: string }> = {
     '1m': { interval: '1m', range: '1d' },
     '5m': { interval: '5m', range: '5d' },
@@ -1024,7 +1091,7 @@ app.get('/api/live/intraday', async (req: Request, res: Response) => {
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; TradeDesk/1.0)', Accept: 'application/json' },
     });
     if (!resp.ok) {
-      res.json({ ok: false, candles: [], source: 'fallback' });
+      res.json({ ok: false, candles: [], source: 'Unavailable', reason: `Yahoo HTTP ${resp.status}` });
       return;
     }
     const json = (await resp.json()) as {
@@ -1047,10 +1114,10 @@ app.get('/api/live/intraday', async (req: Request, res: Response) => {
     const ts = r?.timestamp || [];
     const q = r?.indicators?.quote?.[0];
     if (!ts.length || !q) {
-      res.json({ ok: false, candles: [], source: 'fallback' });
+      res.json({ ok: false, candles: [], source: 'Unavailable', reason: 'Empty intraday candle payload.' });
       return;
     }
-    const mult = def.scaleUsdInr ? getUsdInrRate() * (def.unitFactor || 1) : 1;
+    const mult = def.scaleUsdInr ? (usdInr as number) * (def.unitFactor || 1) : 1;
     const candles: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
     for (let i = 0; i < ts.length; i++) {
       const o = q.open?.[i];
@@ -1074,60 +1141,99 @@ app.get('/api/live/intraday', async (req: Request, res: Response) => {
       tf,
       source: 'Yahoo Live',
       candles: candles.slice(-120),
+      ...(candles.length === 0 ? { reason: 'No valid candle bars returned.' } : {}),
     });
   } catch {
-    res.json({ ok: false, candles: [], source: 'fallback' });
+    res.json({ ok: false, candles: [], source: 'Unavailable', reason: 'Failed to fetch live intraday candles.' });
   } finally {
     clearTimeout(timer);
   }
 });
 
-// Groww Live Feed proxy (serves direct Groww 14-symbol quotes + cached universe ticks)
+// Groww Live Feed proxy (never returns fallback or unnamespaced MCX ticks as Groww Live)
 app.get('/api/live/groww', async (_req: Request, res: Response) => {
   try {
     const groww = await getAll14GrowwQuotes(false);
     const ticks: Record<string, NormalizedTick> = {};
-    for (const [id, entry] of quoteCache.entries()) {
-      ticks[id] = entry.tick;
-    }
     for (const [id, q] of Object.entries(groww.quotes)) {
       ticks[id] = { ltp: q.ltp, prev: q.prev, chg: q.chg, pct: q.pct, t: q.t };
       quoteCache.set(id, { tick: ticks[id], fetchedAt: Date.now() });
     }
+    if (!groww.ok || Object.keys(ticks).length === 0) {
+      res.json({
+        ok: false,
+        source: 'Unavailable',
+        reason: groww.reason || 'Groww live feed unavailable.',
+        updated_at: new Date().toISOString(),
+        count: 0,
+        ticks: {},
+      });
+      return;
+    }
     res.json({
-      ok: Object.keys(ticks).length > 0,
+      ok: true,
       source: groww.source,
       updated_at: new Date().toISOString(),
       count: Object.keys(ticks).length,
       ticks,
     });
-  } catch {
-    const ticks: Record<string, NormalizedTick> = {};
-    for (const [id, entry] of quoteCache.entries()) ticks[id] = entry.tick;
+  } catch (err) {
     res.json({
-      ok: Object.keys(ticks).length > 0,
-      source: 'Yahoo Alternate (Fallback)',
+      ok: false,
+      source: 'Unavailable',
+      reason: err instanceof Error ? err.message : 'Groww live feed failed.',
       updated_at: new Date().toISOString(),
-      count: Object.keys(ticks).length,
-      ticks,
+      count: 0,
+      ticks: {},
     });
   }
 });
 
 // --- Server-Side AI Trade Advisor Routes (@google/genai Interactions API) ---
+const AI_QUOTE_MAX_AGE_MS = 60_000;
+
 app.get('/api/ai/telemetry', (_req: Request, res: Response) => {
   res.json(getAiTelemetry());
 });
 
 app.post('/api/ai/trade-plan', async (req: Request, res: Response) => {
   try {
-    const body = req.body as Partial<TradePlanRequest>;
-    if (!body?.symbol || !Number.isFinite(Number(body.spot))) {
-      res.status(400).json({ error: 'symbol and valid spot price are required.' });
+    const body = req.body as Partial<TradePlanRequest> & {
+      synthetic?: boolean;
+      quoteTs?: number | string;
+    };
+    if (!body?.symbol || !Number.isFinite(Number(body.spot)) || Number(body.spot) <= 0) {
+      res.status(400).json({ ok: false, error: 'symbol and valid live spot price are required.' });
       return;
     }
+    if (body.synthetic) {
+      res.status(422).json({
+        ok: false,
+        error: 'AI Trade Advisor is disabled on synthetic/sample data.',
+      });
+      return;
+    }
+    const symUp = String(body.symbol).toUpperCase();
+    const spec = resolveAllowedSymbol(symUp);
+    const mkt = getIstMarketState();
+    const isMarketOpen = spec?.marketGroup === 'MCX' ? mkt.mcxOpen : mkt.indexOpen;
+    if (isMarketOpen) {
+      const tsMs =
+        typeof body.quoteTs === 'number'
+          ? body.quoteTs
+          : typeof body.quoteTs === 'string'
+          ? Date.parse(body.quoteTs)
+          : NaN;
+      if (!Number.isFinite(tsMs) || Date.now() - tsMs > AI_QUOTE_MAX_AGE_MS) {
+        res.status(422).json({
+          ok: false,
+          error: 'AI Trade Advisor disabled: quote is stale (>60s old) during market hours.',
+        });
+        return;
+      }
+    }
     const plan = await generateTradePlan({
-      symbol: String(body.symbol).toUpperCase(),
+      symbol: symUp,
       spot: Number(body.spot),
       dayChgPct: Number(body.dayChgPct || 0),
       pcr: Number(body.pcr || 1),
@@ -1159,9 +1265,36 @@ app.post('/api/ai/trade-plan', async (req: Request, res: Response) => {
 
 app.post('/api/ai/market-scan', async (req: Request, res: Response) => {
   try {
-    const items = Array.isArray(req.body?.items) ? (req.body.items as MarketScanItemInput[]).slice(0, 16) : [];
+    if (req.body?.synthetic) {
+      res.status(422).json({
+        ok: false,
+        error: 'AI Market Scan is disabled on synthetic/sample data.',
+      });
+      return;
+    }
+    const rawItems = Array.isArray(req.body?.items)
+      ? (req.body.items as Array<MarketScanItemInput & { synthetic?: boolean; quoteTs?: number | string }>).slice(0, 16)
+      : [];
+    const mkt = getIstMarketState();
+    const now = Date.now();
+    const items = rawItems.filter((it) => {
+      if (it.synthetic || !Number.isFinite(Number(it.spot)) || Number(it.spot) <= 0) return false;
+      const spec = resolveAllowedSymbol(String(it.symbol || '').toUpperCase());
+      const isMarketOpen = spec?.marketGroup === 'MCX' ? mkt.mcxOpen : mkt.indexOpen;
+      if (!isMarketOpen) return true;
+      const tsMs =
+        typeof it.quoteTs === 'number'
+          ? it.quoteTs
+          : typeof it.quoteTs === 'string'
+          ? Date.parse(it.quoteTs)
+          : NaN;
+      return Number.isFinite(tsMs) && now - tsMs <= AI_QUOTE_MAX_AGE_MS;
+    });
     if (!items.length) {
-      res.status(400).json({ error: 'items array is required.' });
+      res.status(422).json({
+        ok: false,
+        error: 'No fresh live quotes (<=60s in market hours) available for AI market scan.',
+      });
       return;
     }
     const result = await generateMarketScan(items);
@@ -1270,8 +1403,19 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
 });
 
 startBracketSafetyLoop((symbol: string) => {
-  const key = symbol.toUpperCase();
-  return quoteCache.get(key)?.tick?.ltp ?? null;
+  const key = symbol.trim().toUpperCase();
+  const cached = quoteCache.get(key);
+  if (cached && Number.isFinite(cached.tick.ltp) && cached.tick.ltp > 0) {
+    return { ltp: cached.tick.ltp, ts: cached.fetchedAt };
+  }
+  // Check live option contract ticks emitted from Groww option chains
+  const optTick = getLatestTicks().find(
+    (tk) => tk.sym.trim().toUpperCase() === key && tk.lp > 0
+  );
+  if (optTick) {
+    return { ltp: optTick.lp, ts: optTick.ts };
+  }
+  return null;
 });
 startAlternateTickPoller(15_000);
 startNewsCalendarPoller();

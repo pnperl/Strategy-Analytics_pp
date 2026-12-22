@@ -16,18 +16,20 @@ import {
 } from 'lucide-react';
 import {
   FNO_SYMBOLS,
-  buildOptionChain,
+  QUOTE_MAX_AGE_MS,
   computeVerifiedMultiTfSr,
   diagnoseLosingTrade,
   estimateIndianCharges,
   evaluateEntryGuardrails,
   formatCompactINR,
   formatOptPx,
-  generateSyntheticCandles,
   getFnoSpec,
   getMarketSession,
+  isQuoteFresh,
   scoreMultiFactorDirection,
   selectActiveExpiry,
+  type OptionChainSnapshot,
+  type OptionLeg,
 } from '../lib/fnoCore';
 import {
   DEFAULT_PAPER_CAPITAL,
@@ -81,7 +83,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
   const {
     account,
     liveSpotPrices,
-    getPositionLtp,
+    getPositionQuote,
     getUnderlyingSpot,
     refreshContractLiveQuote,
     placeOrder,
@@ -331,8 +333,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           const spec = getFnoSpec(pos.symbol);
           const sess = getMarketSession(spec.marketGroup);
           const holdMin = (Date.now() - new Date(pos.openedAt).getTime()) / 60_000;
-          const ltp = getPositionLtp(pos);
-          const drawPct = ((ltp - pos.entryPrice) / Math.max(pos.entryPrice, 0.01)) * 100;
+          const posQuote = getPositionQuote(pos);
+          const ltp = posQuote.ltp;
 
           if (sess.isEodSquareOff) {
             const freshExit = await refreshContractLiveQuote({
@@ -342,57 +344,182 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               type: pos.optionType,
               contractSymbol: pos.contractSymbol,
             });
+            const exitPx = freshExit?.ltp ?? (!posQuote.stale ? ltp : null);
+            if (!exitPx || exitPx <= 0) {
+              addLog('warn', `EOD exit skipped for ${pos.contractSymbol || pos.symbol}: no fresh quote (marked STALE; kept open).`);
+              continue;
+            }
             closePosition(
               pos.id,
               'EOD Square-Off (final 15m)',
-              freshExit?.ltp ?? ltp,
-              `Mandatory EOD risk exit (${freshExit?.sourceLabel || 'cached'})`,
+              exitPx,
+              `Mandatory EOD risk exit (${freshExit?.sourceLabel || 'fresh quote'})`,
               'Protects capital from overnight gap risk'
             );
             continue;
           }
 
-          // Reversal check with 12m early-churn hysteresis
-          const spot = getUnderlyingSpot(pos.symbol) || spec.defaultSpot;
-          const exp = selectActiveExpiry(spec, pos.expiryIso || null, cfg.autoRollLowDte);
-          const ch = buildOptionChain(spec, spot, liveSpotPrices[pos.symbol]?.pct || 0, exp, 'Groww Live');
-          const c15 = generateSyntheticCandles(spot, '15m', 48, spec.id.charCodeAt(0), 0.003, liveSpotPrices[pos.symbol]?.pct || 0);
-          const dir = scoreMultiFactorDirection(ch, c15);
-          const fullOpposite =
-            (pos.optionType === 'CE' && dir.bias === 'BEAR' && Math.abs(dir.score) >= 3) ||
-            (pos.optionType === 'PE' && dir.bias === 'BULL' && Math.abs(dir.score) >= 3);
+          if (!ltp || ltp <= 0 || posQuote.stale) continue;
+          const drawPct = ((ltp - pos.entryPrice) / Math.max(pos.entryPrice, 0.01)) * 100;
 
-          if (fullOpposite && (holdMin >= 12 || drawPct <= -6)) {
-            const freshExit = await refreshContractLiveQuote({
-              symbol: pos.symbol,
-              expiry: pos.expiryIso,
-              strike: pos.strike,
-              type: pos.optionType,
-              contractSymbol: pos.contractSymbol,
-            });
-            closePosition(
-              pos.id,
-              'AI Opposite-Trend Exit',
-              freshExit?.ltp ?? ltp,
-              `Full opposite trend (${dir.directionNote})`,
-              holdMin < 12 ? 'Drawdown ≤ -6% bypassed 12m grace' : 'After 12m hysteresis window'
-            );
+          // Reversal check uses real live chain & candles only (no synthetic fallback)
+          try {
+            const [cResp, bResp] = await Promise.all([
+              fetch(`/api/option-chain?symbol=${encodeURIComponent(spec.id)}&count=8&mode=groww`, { cache: 'no-store' }),
+              fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=15m&mode=groww`, { cache: 'no-store' }),
+            ]);
+            const cd = await cResp.json().catch(() => null);
+            const bd = await bResp.json().catch(() => null);
+            if (!cResp.ok || !cd?.ok || cd.synthetic || !Array.isArray(cd.rows) || !cd.rows.length) continue;
+            if (sess.isOpen && !isQuoteFresh(cd.updatedAt, QUOTE_MAX_AGE_MS)) continue;
+            const totalCeOiChg = cd.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
+            const totalPeOiChg = cd.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
+            const ch: OptionChainSnapshot = {
+              symbol: cd.symbol,
+              spec: { ...spec, lotSize: Number(cd.lotSize) || spec.lotSize },
+              spot: Number(cd.spot),
+              prevClose: Number(cd.spotPrevClose) || Number(cd.spot),
+              dayChgPct: Number(cd.dayChgPct) || 0,
+              expiry: { dateIso: cd.expiry, label: cd.expiryLabel || cd.expiry, shortLabel: cd.expiryLabel || cd.expiry, dte: Number(cd.dteDays) || 0, isLowDte: Number(cd.dteDays) <= 2 },
+              source: cd.sourceLabel || 'Groww Live',
+              synthetic: false,
+              updatedAt: cd.updatedAt,
+              atmStrike: Number(cd.atm),
+              rows: cd.rows,
+              totalCeOi: Number(cd.totalCeOi) || 0,
+              totalPeOi: Number(cd.totalPeOi) || 0,
+              totalCeOiChg,
+              totalPeOiChg,
+              pcr: Number(cd.pcr) || 0,
+              oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 0,
+              netPeMinusCeOiChg: Number(cd.netPeMinusCeOiChg) || 0,
+              maxPainStrike: Number(cd.maxPainStrike) || 0,
+              callWallStrike: Number(cd.callWallStrike) || 0,
+              putWallStrike: Number(cd.putWallStrike) || 0,
+              maxCeOi: Number(cd.maxCeOi) || 0,
+              maxPeOi: Number(cd.maxPeOi) || 0,
+              freshCallWriteStrikes: [],
+              freshPutWriteStrikes: [],
+            };
+            const c15 = bd?.ok && !bd?.synthetic && Array.isArray(bd.candles) ? bd.candles : [];
+            const dir = scoreMultiFactorDirection(ch, c15);
+            const fullOpposite =
+              (pos.optionType === 'CE' && dir.bias === 'BEAR' && Math.abs(dir.score) >= 3) ||
+              (pos.optionType === 'PE' && dir.bias === 'BULL' && Math.abs(dir.score) >= 3);
+
+            if (fullOpposite && (holdMin >= 12 || drawPct <= -6)) {
+              const freshExit = await refreshContractLiveQuote({
+                symbol: pos.symbol,
+                expiry: pos.expiryIso,
+                strike: pos.strike,
+                type: pos.optionType,
+                contractSymbol: pos.contractSymbol,
+              });
+              if (!freshExit?.ltp || freshExit.ltp <= 0) {
+                addLog('warn', `Opposite-trend exit skipped for ${pos.contractSymbol || pos.symbol}: no fresh quote (kept open).`);
+                continue;
+              }
+              closePosition(
+                pos.id,
+                'AI Opposite-Trend Exit',
+                freshExit.ltp,
+                `Full opposite trend (${dir.directionNote})`,
+                holdMin < 12 ? 'Drawdown ≤ -6% bypassed 12m grace' : 'After 12m hysteresis window'
+              );
+            }
+          } catch {
+            // Keep position open on feed failure
           }
         }
       }
 
-      // Step 2: Evaluate each F&O/MCX watchlist symbol
+      // Step 2: Evaluate each F&O/MCX watchlist symbol (real fresh live data only)
       for (const sym of watch) {
         const spec = getFnoSpec(sym);
         const sess = getMarketSession(spec.marketGroup);
-        const spot = getUnderlyingSpot(sym) || spec.defaultSpot;
-        const pct = liveSpotPrices[sym]?.pct || 0;
+        if (!sess.isOpen) {
+          pausedMarkets++;
+          addScanAudit({
+            symbol: sym,
+            spot: getUnderlyingSpot(sym) || 0,
+            pcr: 0,
+            expiry: '-',
+            dte: 0,
+            directionNote: 'Market closed',
+            action: 'PAUSED',
+            guardrailNote: sess.detail,
+            checklist: [],
+            aiModel: 'deterministic-fast-path',
+          });
+          continue;
+        }
+
         const exp = selectActiveExpiry(spec, null, cfg.autoRollLowDte);
-        const ch = buildOptionChain(spec, spot, pct, exp, 'Yahoo/Groww Alternate');
-        const c15 = generateSyntheticCandles(spot, '15m', 64, spec.id.charCodeAt(0), 0.003, pct);
-        const c5 = generateSyntheticCandles(spot, '5m', 64, spec.id.charCodeAt(0) + 1, 0.0022, pct);
-        const c60 = generateSyntheticCandles(spot, '60m', 48, spec.id.charCodeAt(0) + 2, 0.004, pct);
-        const sr = computeVerifiedMultiTfSr(spot, spec, { '5m': c5, '15m': c15, '60m': c60 }, { callWall: ch.callWallStrike, putWall: ch.putWallStrike });
+        let ch: OptionChainSnapshot | null = null;
+        let c15: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+        let c5: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
+        try {
+          const [cResp, b15Resp, b5Resp] = await Promise.all([
+            fetch(`/api/option-chain?symbol=${encodeURIComponent(spec.id)}&count=10&mode=groww&forceFresh=1`, { cache: 'no-store' }),
+            fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=15m&mode=groww`, { cache: 'no-store' }),
+            fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=5m&mode=groww`, { cache: 'no-store' }),
+          ]);
+          const cd = await cResp.json().catch(() => null);
+          const b15 = await b15Resp.json().catch(() => null);
+          const b5 = await b5Resp.json().catch(() => null);
+          if (!cResp.ok || !cd?.ok || cd.synthetic || !Array.isArray(cd.rows) || !cd.rows.length || !isQuoteFresh(cd.updatedAt, QUOTE_MAX_AGE_MS)) {
+            skipped++;
+            addScanAudit({
+              symbol: sym,
+              spot: 0,
+              pcr: 0,
+              expiry: '-',
+              dte: 0,
+              directionNote: 'Feed unavailable / stale',
+              action: 'WAIT',
+              guardrailNote: cd?.reason || cd?.error || 'Live quote missing or older than 60s',
+              checklist: [],
+              aiModel: 'deterministic-fast-path',
+            });
+            continue;
+          }
+          const totalCeOiChg = cd.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
+          const totalPeOiChg = cd.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
+          ch = {
+            symbol: cd.symbol,
+            spec: { ...spec, lotSize: Number(cd.lotSize) || spec.lotSize },
+            spot: Number(cd.spot),
+            prevClose: Number(cd.spotPrevClose) || Number(cd.spot),
+            dayChgPct: Number(cd.dayChgPct) || 0,
+            expiry: { dateIso: cd.expiry, label: cd.expiryLabel || cd.expiry, shortLabel: cd.expiryLabel || cd.expiry, dte: Number(cd.dteDays) || exp.dte, isLowDte: Number(cd.dteDays) <= 2 },
+            source: cd.sourceLabel || 'Groww Live',
+            synthetic: false,
+            updatedAt: cd.updatedAt,
+            atmStrike: Number(cd.atm),
+            rows: cd.rows as Array<{ strike: number; isAtm: boolean; ce: OptionLeg; pe: OptionLeg }>,
+            totalCeOi: Number(cd.totalCeOi) || 0,
+            totalPeOi: Number(cd.totalPeOi) || 0,
+            totalCeOiChg,
+            totalPeOiChg,
+            pcr: Number(cd.pcr) || 0,
+            oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 0,
+            netPeMinusCeOiChg: Number(cd.netPeMinusCeOiChg) || 0,
+            maxPainStrike: Number(cd.maxPainStrike) || 0,
+            callWallStrike: Number(cd.callWallStrike) || 0,
+            putWallStrike: Number(cd.putWallStrike) || 0,
+            maxCeOi: Number(cd.maxCeOi) || 0,
+            maxPeOi: Number(cd.maxPeOi) || 0,
+            freshCallWriteStrikes: [],
+            freshPutWriteStrikes: [],
+          };
+          c15 = b15?.ok && !b15?.synthetic && Array.isArray(b15.candles) ? b15.candles : [];
+          c5 = b5?.ok && !b5?.synthetic && Array.isArray(b5.candles) ? b5.candles : [];
+        } catch {
+          skipped++;
+          continue;
+        }
+        const spot = ch.spot;
+        const sr = computeVerifiedMultiTfSr(spot, spec, { '5m': c5, '15m': c15 }, { callWall: ch.callWallStrike, putWall: ch.putWallStrike });
         const dir = scoreMultiFactorDirection(ch, c15);
         const gr = evaluateEntryGuardrails({
           chain: ch,
@@ -405,23 +532,6 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           configuredMaxHoldMin: cfg.maxHoldMin,
           minConfidence: cfg.minConfidence,
         });
-
-        if (!sess.isOpen) {
-          pausedMarkets++;
-          addScanAudit({
-            symbol: sym,
-            spot,
-            pcr: ch.pcr,
-            expiry: exp.shortLabel,
-            dte: exp.dte,
-            directionNote: dir.directionNote,
-            action: 'PAUSED',
-            guardrailNote: sess.detail,
-            checklist: gr.checklist,
-            aiModel: 'deterministic-fast-path',
-          });
-          continue;
-        }
 
         const alreadyOpen = account.positions.some((p) => p.symbol === sym);
         if (alreadyOpen || !gr.canEnter || !cfg.autoEntry || entered >= openSlots) {
@@ -457,7 +567,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               body: JSON.stringify({
                 symbol: sym,
                 spot,
-                dayChgPct: pct,
+                dayChgPct: ch.dayChgPct,
                 pcr: ch.pcr,
                 maxPain: ch.maxPainStrike,
                 expiry: exp.shortLabel,
@@ -476,6 +586,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 suggestedDelta: gr.suggestedLeg.delta,
                 slPct: gr.effectiveSlPct,
                 targetPct: gr.effectiveTargetPct,
+                synthetic: false,
+                quoteTs: ch.updatedAt,
               }),
             });
             if (resp.ok) {
@@ -512,8 +624,13 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           type: leg.type,
           contractSymbol: leg.contractSymbol,
         });
-        const entryPx = freshEntry?.ltp ?? leg.ltp;
-        const entrySpotPx = freshEntry?.spot || spot;
+        if (!freshEntry || !Number.isFinite(freshEntry.ltp) || freshEntry.ltp <= 0) {
+          skipped++;
+          addLog('warn', `Entry skipped for ${leg.contractSymbol}: uncached live quote unavailable.`);
+          continue;
+        }
+        const entryPx = freshEntry.ltp;
+        const entrySpotPx = freshEntry.spot || spot;
         const qty = spec.lotSize * cfg.lotsPerTrade;
         const sl = Number((entryPx * (1 - gr.effectiveSlPct / 100)).toFixed(2));
         const tg = Number((entryPx * (1 + gr.effectiveTargetPct / 100)).toFixed(2));
@@ -528,8 +645,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           isOption: true,
           optionType: leg.type,
           strike: leg.strike,
-          expiryIso: exp.dateIso,
-          dteAtEntry: exp.dte,
+          expiryIso: ch.expiry.dateIso,
+          dteAtEntry: ch.expiry.dte,
           price: entryPx,
           entrySpot: entrySpotPx,
           sl,
@@ -540,6 +657,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           directionNote: dir.directionNote,
           entryLogic: aiRationale,
           checklist: gr.checklist,
+          synthetic: false,
+          quoteTs: Date.now(),
         });
 
         if (placed.ok) {
@@ -548,11 +667,11 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             symbol: sym,
             spot,
             pcr: ch.pcr,
-            expiry: exp.shortLabel,
-            dte: exp.dte,
+            expiry: ch.expiry.shortLabel,
+            dte: ch.expiry.dte,
             directionNote: dir.directionNote,
             action: 'ENTER',
-            entryLogic: `BUY ${leg.contractSymbol} @ ₹${formatOptPx(leg.ltp)} · SL ₹${formatOptPx(sl)} · TG ₹${formatOptPx(tg)}`,
+            entryLogic: `BUY ${leg.contractSymbol} @ ₹${formatOptPx(entryPx)} · SL ₹${formatOptPx(sl)} · TG ₹${formatOptPx(tg)}`,
             guardrailNote: gr.guardrailNote,
             checklist: gr.checklist,
             aiModel,
@@ -568,7 +687,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
     } finally {
       setScanning(false);
     }
-  }, [account, liveSpotPrices, metrics.equity, getPositionLtp, getUnderlyingSpot, refreshContractLiveQuote, placeOrder, closePosition, addLog, addScanAudit]);
+  }, [account, liveSpotPrices, metrics.equity, getPositionQuote, getUnderlyingSpot, refreshContractLiveQuote, placeOrder, closePosition, addLog, addScanAudit]);
 
   // Variable auto-run scan interval (1–240m)
   useEffect(() => {
@@ -1034,20 +1153,36 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
                   {account.positions.map((pos) => {
-                    const ltp = getPositionLtp(pos);
-                    const pnl = pos.side === 'BUY' ? (ltp - pos.entryPrice) * pos.qty : (pos.entryPrice - ltp) * pos.qty;
+                    const q = getPositionQuote(pos);
+                    const ltp = q.ltp;
+                    const isStale = ltp === null || q.stale;
+                    const pnl =
+                      ltp !== null
+                        ? pos.side === 'BUY'
+                          ? (ltp - pos.entryPrice) * pos.qty
+                          : (pos.entryPrice - ltp) * pos.qty
+                        : null;
                     const editing = editingPosId === pos.id;
                     return (
                       <tr key={pos.id}>
                         <td className="px-3 py-2 font-semibold text-slate-900 dark:text-slate-100">
                           {pos.contractSymbol || pos.symbol}
-                          <div className="text-[10px] font-sans font-normal text-slate-500">{pos.strategy}</div>
+                          <div className="text-[10px] font-sans font-normal text-slate-500">
+                            {pos.strategy}
+                            {isStale ? ' · STALE (no fresh quote)' : ''}
+                          </div>
                         </td>
                         <td className={`px-3 py-2 ${pos.side === 'BUY' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {pos.side} {pos.qty}
                         </td>
                         <td className="px-3 py-2 text-right">₹{formatOptPx(pos.entryPrice)}</td>
-                        <td className="px-3 py-2 text-right">₹{formatOptPx(ltp)}</td>
+                        <td className="px-3 py-2 text-right">
+                          {isStale ? (
+                            <span className="text-amber-600 dark:text-amber-400 font-semibold">STALE</span>
+                          ) : (
+                            `₹${formatOptPx(ltp as number)}`
+                          )}
+                        </td>
                         <td className="px-3 py-2 text-right">
                           {editing ? (
                             <div className="inline-flex items-center gap-1">
@@ -1068,8 +1203,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                             <span>{pos.sl ? `₹${formatOptPx(pos.sl)}` : '–'} / {pos.target ? `₹${formatOptPx(pos.target)}` : '–'}</span>
                           )}
                         </td>
-                        <td className={`px-3 py-2 text-right font-bold ${pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                          {formatCompactINR(pnl, true)}
+                        <td className={`px-3 py-2 text-right font-bold ${isStale ? 'text-amber-600 dark:text-amber-400' : pnl !== null && pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {isStale ? 'STALE' : pnl !== null ? formatCompactINR(pnl, true) : '–'}
                         </td>
                         <td className="px-3 py-2 text-right whitespace-nowrap space-x-1.5">
                           <button
@@ -1086,8 +1221,10 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                           </button>
                           <button
                             type="button"
+                            disabled={isStale}
+                            title={isStale ? 'Cannot exit without fresh quote (kept open)' : 'Manual exit'}
                             onClick={() => closePosition(pos.id, 'Manual exit')}
-                            className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 font-sans cursor-pointer"
+                            className="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-600 dark:text-rose-300 font-sans cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                           >
                             Exit
                           </button>

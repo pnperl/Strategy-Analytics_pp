@@ -32,8 +32,11 @@ export interface SafetyTriggerEvent {
 
 const SNAPSHOT_FILE = path.resolve('/tmp', 'td_paper_brackets.json');
 
+const QUOTE_MAX_AGE_MS = 60_000;
+
 let trackedPositions: TrackedPosition[] = [];
 let pendingTriggers: SafetyTriggerEvent[] = [];
+let stalePositionIds: string[] = [];
 let lastCheckAt: string | null = null;
 let totalChecks = 0;
 
@@ -41,7 +44,7 @@ function saveSnapshot() {
   try {
     fs.writeFileSync(
       SNAPSHOT_FILE,
-      JSON.stringify({ trackedPositions, pendingTriggers, lastCheckAt }),
+      JSON.stringify({ trackedPositions, pendingTriggers, stalePositionIds, lastCheckAt }),
       'utf8'
     );
   } catch {
@@ -54,10 +57,12 @@ try {
     const raw = JSON.parse(fs.readFileSync(SNAPSHOT_FILE, 'utf8')) as {
       trackedPositions?: TrackedPosition[];
       pendingTriggers?: SafetyTriggerEvent[];
+      stalePositionIds?: string[];
       lastCheckAt?: string | null;
     };
     if (Array.isArray(raw.trackedPositions)) trackedPositions = raw.trackedPositions;
     if (Array.isArray(raw.pendingTriggers)) pendingTriggers = raw.pendingTriggers;
+    if (Array.isArray(raw.stalePositionIds)) stalePositionIds = raw.stalePositionIds;
     lastCheckAt = raw.lastCheckAt || null;
   }
 } catch {
@@ -68,6 +73,7 @@ export function syncTrackedPositions(positions: TrackedPosition[]): {
   ok: true;
   trackedCount: number;
   triggered: SafetyTriggerEvent[];
+  stalePositionIds: string[];
   lastCheckAt: string | null;
 } {
   trackedPositions = Array.isArray(positions) ? positions.slice(0, 100) : [];
@@ -75,11 +81,13 @@ export function syncTrackedPositions(positions: TrackedPosition[]): {
   // Drain triggers that correspond to positions being acknowledged/synced
   const delivered = pendingTriggers.filter((t) => activeIds.has(t.positionId));
   pendingTriggers = pendingTriggers.filter((t) => !activeIds.has(t.positionId));
+  stalePositionIds = stalePositionIds.filter((id) => activeIds.has(id));
   saveSnapshot();
   return {
     ok: true,
     trackedCount: trackedPositions.length,
     triggered: delivered,
+    stalePositionIds,
     lastCheckAt,
   };
 }
@@ -88,46 +96,70 @@ export function getSafetyNetStatus() {
   return {
     trackedCount: trackedPositions.length,
     pendingTriggersCount: pendingTriggers.length,
+    staleCount: stalePositionIds.length,
+    stalePositionIds,
     lastCheckAt,
     totalChecks,
   };
 }
 
-export function startBracketSafetyLoop(getLtp: (symbol: string) => number | null): void {
+export interface FreshQuoteLookup {
+  ltp: number;
+  ts: number; // epoch ms when quote was fetched
+}
+
+export function startBracketSafetyLoop(
+  getQuote: (symbol: string) => FreshQuoteLookup | null
+): void {
   setInterval(() => {
     totalChecks++;
-    lastCheckAt = new Date().toISOString();
-    if (!trackedPositions.length) return;
+    const now = Date.now();
+    lastCheckAt = new Date(now).toISOString();
+    if (!trackedPositions.length) {
+      stalePositionIds = [];
+      return;
+    }
 
     const alreadyTriggered = new Set(pendingTriggers.map((t) => t.positionId));
+    const nextStale: string[] = [];
     let changed = false;
 
     for (const pos of trackedPositions) {
       if (alreadyTriggered.has(pos.id)) continue;
 
-      // Time-stop check
+      // Require a real, fresh quote (<= 60s old). Never exit at entry price!
+      const lookupKey = pos.isOption && pos.contractSymbol ? pos.contractSymbol : pos.symbol;
+      const q = getQuote(lookupKey);
+      const isFresh =
+        q !== null &&
+        Number.isFinite(q.ltp) &&
+        q.ltp > 0 &&
+        Number.isFinite(q.ts) &&
+        now - q.ts <= QUOTE_MAX_AGE_MS;
+
+      if (!isFresh) {
+        nextStale.push(pos.id);
+        continue;
+      }
+
+      const ltp = q.ltp;
+
+      // Time-stop check — only triggers when a fresh quote exists
       if (pos.maxHoldMin && pos.maxHoldMin > 0) {
-        const holdMin = (Date.now() - new Date(pos.openedAt).getTime()) / 60_000;
+        const holdMin = (now - new Date(pos.openedAt).getTime()) / 60_000;
         if (holdMin >= pos.maxHoldMin) {
-          const exitPx = pos.isOption ? pos.entryPrice : getLtp(pos.symbol) ?? pos.entryPrice;
           pendingTriggers.push({
             positionId: pos.id,
             symbol: pos.symbol,
             contractSymbol: pos.contractSymbol,
-            exitPrice: exitPx,
+            exitPrice: ltp,
             reason: `Server Time-Stop (${Math.round(holdMin)}m ≥ ${pos.maxHoldMin}m)`,
-            triggeredAt: new Date().toISOString(),
+            triggeredAt: new Date(now).toISOString(),
           });
           changed = true;
           continue;
         }
       }
-
-      // Skip option contract price comparison against spot price
-      if (pos.isOption) continue;
-
-      const ltp = getLtp(pos.symbol);
-      if (!ltp || !Number.isFinite(ltp) || ltp <= 0) continue;
 
       let reason: string | null = null;
       if (pos.side === 'BUY') {
@@ -145,10 +177,18 @@ export function startBracketSafetyLoop(getLtp: (symbol: string) => number | null
           contractSymbol: pos.contractSymbol,
           exitPrice: ltp,
           reason,
-          triggeredAt: new Date().toISOString(),
+          triggeredAt: new Date(now).toISOString(),
         });
         changed = true;
       }
+    }
+
+    if (
+      nextStale.length !== stalePositionIds.length ||
+      nextStale.some((id, i) => stalePositionIds[i] !== id)
+    ) {
+      stalePositionIds = nextStale;
+      changed = true;
     }
 
     if (changed) saveSnapshot();

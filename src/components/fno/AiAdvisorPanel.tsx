@@ -6,11 +6,10 @@ import {
   type MultiTfSrReport,
   type OptionChainSnapshot,
   FNO_SYMBOLS,
-  buildOptionChain,
+  QUOTE_MAX_AGE_MS,
   formatOptPx,
-  generateSyntheticCandles,
   getMarketSession,
-  scoreMultiFactorDirection,
+  isQuoteFresh,
   selectActiveExpiry,
 } from '../../lib/fnoCore';
 import type { PaperOrderDraft } from '../../context/PaperContext';
@@ -66,7 +65,7 @@ interface AiAdvisorPanelProps {
   direction: DirectionScoreResult;
   srReport: MultiTfSrReport;
   guardrail: GuardrailEvaluation;
-  liveSpotPrices: Record<string, { ltp: number; pct: number; prev: number }>;
+  liveSpotPrices: Record<string, { ltp: number; pct: number; prev: number; t?: number }>;
   autoRollLowDte: boolean;
   slPct: number;
   targetPct: number;
@@ -104,7 +103,22 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
     fetchTelemetry();
   }, []);
 
+  const session = getMarketSession(chain.spec.marketGroup);
+  const isSynthetic = Boolean(chain.synthetic);
+  const isStale = session.isOpen && !isQuoteFresh(chain.updatedAt, QUOTE_MAX_AGE_MS);
+  const aiBlockedReason = isSynthetic
+    ? 'AI Advisor is disabled on SAMPLE/synthetic data.'
+    : isStale
+    ? 'AI Advisor is disabled: live quote is older than 60s during market hours.'
+    : chain.spot <= 0
+    ? 'No live spot quote available.'
+    : null;
+
   const handleSinglePlan = async (forceBypassFastPath = false) => {
+    if (aiBlockedReason) {
+      setError(aiBlockedReason);
+      return;
+    }
     setLoadingPlan(true);
     setError(null);
     try {
@@ -134,6 +148,8 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
           slPct: guardrail.effectiveSlPct || slPct,
           targetPct: guardrail.effectiveTargetPct || targetPct,
           fastPathReason: !forceBypassFastPath && guardrail.skipAiCall ? guardrail.guardrailNote : null,
+          synthetic: isSynthetic,
+          quoteTs: chain.updatedAt,
         }),
       });
       const data = await resp.json();
@@ -148,42 +164,53 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
   };
 
   const handleMarketScan = async () => {
+    if (isSynthetic) {
+      setError('AI Market Scan is disabled on SAMPLE/synthetic data.');
+      return;
+    }
     setLoadingScan(true);
     setError(null);
     try {
-      const items = FNO_SYMBOLS.slice(0, 10).map((spec) => {
-        const q = liveSpotPrices[spec.id];
-        const spot = q?.ltp || spec.defaultSpot;
-        const pct = q?.pct || 0;
-        const exp = selectActiveExpiry(spec, null, autoRollLowDte);
-        const ch = buildOptionChain(spec, spot, pct, exp, 'Yahoo/Groww Alternate');
-        const candles = generateSyntheticCandles(spot, '15m', 48, spec.id.charCodeAt(0), 0.003, pct);
-        const dir = scoreMultiFactorDirection(ch, candles);
-        const sess = getMarketSession(spec.marketGroup);
-        const blockedReason = !sess.isOpen
-          ? sess.label
-          : dir.bias === 'NEUTRAL'
-          ? 'Sideways chop'
-          : null;
-        return {
-          symbol: spec.id,
-          spot,
-          dayChgPct: pct,
-          pcr: ch.pcr,
-          bias: dir.bias,
-          score: dir.score,
-          confidence: dir.confidence,
-          dte: exp.dte,
-          oiFlow: dir.oiFlowLabel,
-          contract: ch.rows.find((r) => r.isAtm)?.[dir.bias === 'BEAR' ? 'pe' : 'ce']?.contractSymbol || null,
-          ltp: ch.rows.find((r) => r.isAtm)?.[dir.bias === 'BEAR' ? 'pe' : 'ce']?.ltp || null,
-          blockedReason,
-        };
-      });
+      const items = FNO_SYMBOLS.slice(0, 10)
+        .map((spec) => {
+          const q = liveSpotPrices[spec.id];
+          if (!q || !Number.isFinite(q.ltp) || q.ltp <= 0) return null;
+          const sess = getMarketSession(spec.marketGroup);
+          if (sess.isOpen && !isQuoteFresh(q.t, QUOTE_MAX_AGE_MS)) return null;
+          const exp = selectActiveExpiry(spec, null, autoRollLowDte);
+          const bias = q.pct > 0.35 ? 'BULL' : q.pct < -0.35 ? 'BEAR' : 'NEUTRAL';
+          const blockedReason = !sess.isOpen
+            ? sess.label
+            : bias === 'NEUTRAL'
+            ? 'Sideways / flat move'
+            : null;
+          return {
+            symbol: spec.id,
+            spot: q.ltp,
+            dayChgPct: q.pct || 0,
+            pcr: spec.id === chain.symbol ? chain.pcr : 0,
+            bias,
+            score: bias === 'BULL' ? 2 : bias === 'BEAR' ? -2 : 0,
+            confidence: 0,
+            dte: exp.dte,
+            oiFlow: spec.id === chain.symbol ? direction.oiFlowLabel : 'Spot Only',
+            contract: null,
+            ltp: null,
+            blockedReason,
+            synthetic: false,
+            quoteTs: q.t ?? null,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      if (!items.length) {
+        throw new Error('No fresh live quotes (<=60s in market hours) available for AI market scan.');
+      }
+
       const resp = await fetch('/api/ai/market-scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items, synthetic: false }),
       });
       const data = await resp.json();
       if (data.telemetry) setTelemetry(data.telemetry);
@@ -211,7 +238,8 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
-            disabled={loadingPlan}
+            disabled={loadingPlan || Boolean(aiBlockedReason)}
+            title={aiBlockedReason || undefined}
             onClick={() => handleSinglePlan(false)}
             className="h-8 px-3 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -220,16 +248,17 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
           </button>
           <button
             type="button"
-            disabled={loadingPlan}
+            disabled={loadingPlan || Boolean(aiBlockedReason)}
             onClick={() => handleSinglePlan(true)}
-            title="Bypass local fast-path and request full AI review"
+            title={aiBlockedReason || 'Bypass local fast-path and request full AI review'}
             className="h-8 px-2.5 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
           >
             Force AI Review
           </button>
           <button
             type="button"
-            disabled={loadingScan}
+            disabled={loadingScan || isSynthetic}
+            title={isSynthetic ? 'Disabled on synthetic data' : undefined}
             onClick={handleMarketScan}
             className="h-8 px-3 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#131c2e] hover:bg-slate-50 dark:hover:bg-[#1b2740] text-xs font-semibold text-slate-800 dark:text-slate-100 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
@@ -238,6 +267,12 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {aiBlockedReason && (
+        <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+          {aiBlockedReason}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-200">
@@ -266,7 +301,7 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
                 {plan.cached ? ' (cached WAIT)' : ''}
               </span>
             </div>
-            {plan.action !== 'WAIT' && guardrail.suggestedLeg && (
+            {plan.action !== 'WAIT' && guardrail.suggestedLeg && !aiBlockedReason && (
               <button
                 type="button"
                 onClick={() => {

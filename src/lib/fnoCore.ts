@@ -8,9 +8,9 @@ export type TradeBias = 'BULL' | 'BEAR' | 'NEUTRAL';
 export type TimeframeKey = '1m' | '5m' | '15m' | '60m';
 
 export interface FnoSymbolSpec {
-  id: string; // e.g. NIFTY, BANKNIFTY, CRUDEOIL
+  id: string; // e.g. NIFTY, BANKNIFTY, MCX_CRUDEOIL
   displayName: string;
-  tdId: string; // maps to TradeDesk 561-symbol engine ID if present
+  tdId: string; // maps to TradeDesk 561-symbol engine ID for INDEX only (empty for MCX)
   yahooTicker: string;
   exchange: 'NSE' | 'BSE' | 'MCX';
   segment: MarketSegment;
@@ -108,11 +108,11 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryType: 'weekly',
     expiryWeekday: 5, // Friday
   },
-  // MCX Energy
+  // MCX Energy (namespaced MCX_* with empty tdId so they NEVER collide with global USD series)
   {
-    id: 'CRUDEOIL',
+    id: 'MCX_CRUDEOIL',
     displayName: 'MCX Crude Oil',
-    tdId: 'WTI',
+    tdId: '',
     yahooTicker: 'CL=F',
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
@@ -131,9 +131,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 3,
   },
   {
-    id: 'CRUDEOILM',
+    id: 'MCX_CRUDEOILM',
     displayName: 'MCX Crude Oil Mini',
-    tdId: 'WTI',
+    tdId: '',
     yahooTicker: 'CL=F',
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
@@ -152,9 +152,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 3,
   },
   {
-    id: 'NATURALGAS',
+    id: 'MCX_NATURALGAS',
     displayName: 'MCX Natural Gas',
-    tdId: 'NATGAS',
+    tdId: '',
     yahooTicker: 'NG=F',
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
@@ -173,9 +173,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 2,
   },
   {
-    id: 'NATGASMINI',
+    id: 'MCX_NATGASMINI',
     displayName: 'MCX NatGas Mini',
-    tdId: 'NATGAS',
+    tdId: '',
     yahooTicker: 'NG=F',
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
@@ -195,9 +195,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
   },
   // MCX Bullion
   {
-    id: 'GOLD',
+    id: 'MCX_GOLD',
     displayName: 'MCX Gold (10g)',
-    tdId: 'GOLD',
+    tdId: '',
     yahooTicker: 'GC=F',
     exchange: 'MCX',
     segment: 'MCX_BULLION',
@@ -216,9 +216,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 5,
   },
   {
-    id: 'GOLDM',
+    id: 'MCX_GOLDM',
     displayName: 'MCX Gold Mini',
-    tdId: 'GOLD',
+    tdId: '',
     yahooTicker: 'GC=F',
     exchange: 'MCX',
     segment: 'MCX_BULLION',
@@ -237,9 +237,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 5,
   },
   {
-    id: 'SILVER',
+    id: 'MCX_SILVER',
     displayName: 'MCX Silver (1kg)',
-    tdId: 'SILVER',
+    tdId: '',
     yahooTicker: 'SI=F',
     exchange: 'MCX',
     segment: 'MCX_BULLION',
@@ -258,9 +258,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 5,
   },
   {
-    id: 'SILVERM',
+    id: 'MCX_SILVERM',
     displayName: 'MCX Silver Mini',
-    tdId: 'SILVER',
+    tdId: '',
     yahooTicker: 'SI=F',
     exchange: 'MCX',
     segment: 'MCX_BULLION',
@@ -280,9 +280,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
   },
   // MCX Base Metals
   {
-    id: 'COPPER',
+    id: 'MCX_COPPER',
     displayName: 'MCX Copper (1kg)',
-    tdId: 'COPPER',
+    tdId: '',
     yahooTicker: 'HG=F',
     exchange: 'MCX',
     segment: 'MCX_METAL',
@@ -301,9 +301,9 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     expiryWeekday: 4,
   },
   {
-    id: 'ZINC',
+    id: 'MCX_ZINC',
     displayName: 'MCX Zinc (1kg)',
-    tdId: 'COPPER',
+    tdId: '',
     yahooTicker: 'HG=F',
     exchange: 'MCX',
     segment: 'MCX_METAL',
@@ -324,6 +324,18 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
 export const FNO_SYMBOL_MAP: Record<string, FnoSymbolSpec> = Object.fromEntries(
   FNO_SYMBOLS.map((s) => [s.id, s])
 );
+
+export const QUOTE_MAX_AGE_MS = 60_000;
+
+export function isQuoteFresh(
+  ts: number | string | null | undefined,
+  maxAgeMs = QUOTE_MAX_AGE_MS
+): boolean {
+  if (ts == null) return false;
+  const ms = typeof ts === 'number' ? ts : Date.parse(ts);
+  if (!Number.isFinite(ms)) return false;
+  return Date.now() - ms <= maxAgeMs;
+}
 
 export function getFnoSpec(id: string): FnoSymbolSpec {
   return FNO_SYMBOL_MAP[id.toUpperCase()] || FNO_SYMBOLS[0];
@@ -753,6 +765,8 @@ export interface OptionChainSnapshot {
   dayChgPct: number;
   expiry: ExpiryInfo;
   source: string;
+  synthetic?: boolean;
+  reason?: string;
   updatedAt: string;
   atmStrike: number;
   rows: OptionChainRow[];
@@ -945,7 +959,8 @@ export function buildOptionChain(
     prevClose,
     dayChgPct,
     expiry,
-    source,
+    source: source.toUpperCase().includes('SAMPLE') ? source : 'SAMPLE Simulation (Synthetic)',
+    synthetic: true,
     updatedAt: new Date().toISOString(),
     atmStrike,
     rows,

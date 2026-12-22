@@ -5,8 +5,11 @@ import {
   type GuardrailMemory,
   type MarketSegment,
   type OptionType,
+  QUOTE_MAX_AGE_MS,
   estimateIndianCharges,
   getFnoSpec,
+  getMarketSession,
+  isQuoteFresh,
 } from '../lib/fnoCore';
 import {
   type SoundSettings,
@@ -179,7 +182,7 @@ const STORAGE_KEY = 'td_paper_trader_v2';
 
 export const DEFAULT_ALGO_CONFIG: AlgoFnoConfig = {
   mode: 'fno_ai',
-  watchlist: ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'CRUDEOIL', 'GOLD', 'SILVER'],
+  watchlist: ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MCX_CRUDEOIL', 'MCX_GOLD', 'MCX_SILVER'],
   scanIntervalMin: 15,
   lotsPerTrade: 1,
   maxOpen: 4,
@@ -263,7 +266,27 @@ function loadPaperState(): PaperAccountData {
         strikeLosses: p.guardrailMemory?.strikeLosses || {},
         lastOppositeFlip: p.guardrailMemory?.lastOppositeFlip || {},
       },
-      algo: { ...DEFAULT_ALGO_CONFIG, ...(p.algo || {}) },
+      algo: (() => {
+        const merged = { ...DEFAULT_ALGO_CONFIG, ...(p.algo || {}) };
+        const mcxRenames: Record<string, string> = {
+          CRUDEOIL: 'MCX_CRUDEOIL',
+          CRUDEOILM: 'MCX_CRUDEOILM',
+          NATURALGAS: 'MCX_NATURALGAS',
+          NATGASMINI: 'MCX_NATGASMINI',
+          GOLD: 'MCX_GOLD',
+          GOLDM: 'MCX_GOLDM',
+          SILVER: 'MCX_SILVER',
+          SILVERM: 'MCX_SILVERM',
+          COPPER: 'MCX_COPPER',
+          ZINC: 'MCX_ZINC',
+        };
+        if (Array.isArray(merged.watchlist)) {
+          merged.watchlist = Array.from(
+            new Set(merged.watchlist.map((sym) => mcxRenames[sym.toUpperCase()] || sym.toUpperCase()))
+          );
+        }
+        return merged;
+      })(),
     };
   } catch {
     return makeInitialPaperState();
@@ -277,13 +300,16 @@ function uid() {
 export interface PaperContextValue {
   account: PaperAccountData;
   liveOptionPrices: Record<string, number>;
-  liveSpotPrices: Record<string, { ltp: number; pct: number; prev: number }>;
+  liveOptionTs: Record<string, number>;
+  liveSpotPrices: Record<string, { ltp: number; pct: number; prev: number; t?: number }>;
   fnoSource: string;
+  fnoFeedError: string | null;
+  stalePositionIds: string[];
   soundSettings: SoundSettings;
   setSoundSettings: (s: SoundSettings) => void;
-  updateLiveSpotPrices: (quotes: Record<string, { ltp: number; pct: number; prev: number }>, source: string) => void;
-  updateLiveOptionPrice: (contractSymbol: string, ltp: number) => void;
-  updateLiveOptionPrices: (updates: Record<string, number>) => void;
+  updateLiveSpotPrices: (quotes: Record<string, { ltp: number; pct: number; prev: number; t?: number }>, source: string) => void;
+  updateLiveOptionPrice: (contractSymbol: string, ltp: number, ts?: number) => void;
+  updateLiveOptionPrices: (updates: Record<string, number>, ts?: number) => void;
   refreshContractLiveQuote: (params: {
     symbol: string;
     expiry?: string;
@@ -291,7 +317,8 @@ export interface PaperContextValue {
     type?: OptionType;
     contractSymbol?: string;
   }) => Promise<{ ok: boolean; ltp: number; bid: number; ask: number; spot: number; sourceLabel: string } | null>;
-  getPositionLtp: (pos: UnifiedPaperPosition) => number;
+  getPositionQuote: (pos: UnifiedPaperPosition) => { ltp: number | null; stale: boolean; ageSec: number | null };
+  getPositionLtp: (pos: UnifiedPaperPosition) => number | null;
   getUnderlyingSpot: (symbol: string) => number | null;
   placeOrder: (draft: {
     symbol: string;
@@ -317,6 +344,8 @@ export interface PaperContextValue {
     directionNote?: string;
     entryLogic?: string;
     checklist?: ChecklistItem[];
+    synthetic?: boolean;
+    quoteTs?: number | string | null;
   }) => { ok: true } | { ok: false; error: string };
   editBracket: (posId: string, sl: number | null, target: number | null) => void;
   cancelPendingOrder: (orderId: string) => void;
@@ -331,7 +360,7 @@ export interface PaperContextValue {
   addScanAudit: (entry: Omit<ScanCycleAuditEntry, 'id' | 'ts'>) => void;
   orderDraft: PaperOrderDraft | null;
   setOrderDraft: (draft: PaperOrderDraft | null) => void;
-  serverSafetyStatus: { trackedCount: number; lastCheckAt: string | null };
+  serverSafetyStatus: { trackedCount: number; staleCount: number; lastCheckAt: string | null };
   metrics: {
     deployed: number;
     unrealised: number;
@@ -341,6 +370,7 @@ export interface PaperContextValue {
     marginUtilPct: number;
     winRate: number;
     totalReturnPct: number;
+    staleCount: number;
   };
   quoteTickVersion: number;
 }
@@ -356,12 +386,16 @@ export function PaperProvider({
 }) {
   const [account, setAccount] = useState<PaperAccountData>(() => loadPaperState());
   const [soundSettings, setSoundState] = useState<SoundSettings>(() => loadSoundSettings());
-  const [liveSpotPrices, setLiveSpotPrices] = useState<Record<string, { ltp: number; pct: number; prev: number }>>({});
+  const [liveSpotPrices, setLiveSpotPrices] = useState<Record<string, { ltp: number; pct: number; prev: number; t?: number }>>({});
   const [liveOptionPrices, setLiveOptionPrices] = useState<Record<string, number>>({});
-  const [fnoSource, setFnoSource] = useState<string>('Sample Simulation');
+  const [liveOptionTs, setLiveOptionTs] = useState<Record<string, number>>({});
+  const [fnoSource, setFnoSource] = useState<string>('Connecting...');
+  const [fnoFeedError, setFnoFeedError] = useState<string | null>(null);
+  const [serverStaleIds, setServerStaleIds] = useState<string[]>([]);
   const [orderDraft, setOrderDraft] = useState<PaperOrderDraft | null>(null);
-  const [serverSafetyStatus, setServerSafetyStatus] = useState<{ trackedCount: number; lastCheckAt: string | null }>({
+  const [serverSafetyStatus, setServerSafetyStatus] = useState<{ trackedCount: number; staleCount: number; lastCheckAt: string | null }>({
     trackedCount: 0,
+    staleCount: 0,
     lastCheckAt: null,
   });
 
@@ -382,19 +416,28 @@ export function PaperProvider({
   }, [account]);
 
   const updateLiveSpotPrices = useCallback(
-    (quotes: Record<string, { ltp: number; pct: number; prev: number }>, source: string) => {
-      setLiveSpotPrices((prev) => ({ ...prev, ...quotes }));
+    (quotes: Record<string, { ltp: number; pct: number; prev: number; t?: number }>, source: string) => {
+      const now = Date.now();
+      const stamped: Record<string, { ltp: number; pct: number; prev: number; t?: number }> = {};
+      for (const [k, v] of Object.entries(quotes)) {
+        if (!Number.isFinite(v?.ltp) || v.ltp <= 0) continue;
+        stamped[k.toUpperCase()] = { ...v, t: v.t && Number.isFinite(v.t) ? v.t : now };
+      }
+      if (!Object.keys(stamped).length) return;
+      setLiveSpotPrices((prev) => ({ ...prev, ...stamped }));
       setFnoSource(source);
+      setFnoFeedError(null);
     },
     []
   );
 
-  const updateLiveOptionPrice = useCallback((contractSymbol: string, ltp: number) => {
+  const updateLiveOptionPrice = useCallback((contractSymbol: string, ltp: number, ts = Date.now()) => {
     if (!Number.isFinite(ltp) || ltp <= 0) return;
     setLiveOptionPrices((prev) => (prev[contractSymbol] === ltp ? prev : { ...prev, [contractSymbol]: ltp }));
+    setLiveOptionTs((prev) => ({ ...prev, [contractSymbol]: ts }));
   }, []);
 
-  const updateLiveOptionPrices = useCallback((updates: Record<string, number>) => {
+  const updateLiveOptionPrices = useCallback((updates: Record<string, number>, ts = Date.now()) => {
     const entries = Object.entries(updates).filter(([, px]) => Number.isFinite(px) && px > 0);
     if (!entries.length) return;
     setLiveOptionPrices((prev) => {
@@ -407,6 +450,11 @@ export function PaperProvider({
       }
       if (!changed) return prev;
       return { ...prev, ...Object.fromEntries(entries) };
+    });
+    setLiveOptionTs((prev) => {
+      const next = { ...prev };
+      for (const [k] of entries) next[k] = ts;
+      return next;
     });
   }, []);
 
@@ -452,24 +500,56 @@ export function PaperProvider({
     (symbol: string): number | null => {
       const up = symbol.toUpperCase();
       if (liveSpotPrices[up]?.ltp > 0) return liveSpotPrices[up].ltp;
+      // MCX_* instruments must NEVER fall back to global USD series (GOLD/SILVER/COPPER) in td-core.js
+      if (up.startsWith('MCX_')) return null;
       const spec: FnoSymbolSpec | undefined = getFnoSpec(up);
-      const q = window.TD?.data?.quote?.(up) || (spec ? window.TD?.data?.quote?.(spec.tdId) : null);
+      const q =
+        window.TD?.data?.quote?.(up) ||
+        (spec && spec.id === up && spec.marketGroup === 'INDEX' && spec.tdId
+          ? window.TD?.data?.quote?.(spec.tdId)
+          : null);
       if (q && Number.isFinite(q.c) && q.c > 0) return q.c;
       return null;
     },
     [liveSpotPrices]
   );
 
-  const getPositionLtp = useCallback(
-    (pos: UnifiedPaperPosition): number => {
+  const getPositionQuote = useCallback(
+    (pos: UnifiedPaperPosition): { ltp: number | null; stale: boolean; ageSec: number | null } => {
+      const now = Date.now();
+      const serverFlaggedStale = serverStaleIds.includes(pos.id);
       if (pos.isOption && pos.contractSymbol) {
-        if (liveOptionPrices[pos.contractSymbol] > 0) return liveOptionPrices[pos.contractSymbol];
-        return pos.entryPrice;
+        const px = liveOptionPrices[pos.contractSymbol];
+        const ts = liveOptionTs[pos.contractSymbol];
+        if (!px || !Number.isFinite(px) || px <= 0) {
+          return { ltp: null, stale: true, ageSec: null };
+        }
+        const ageSec = ts ? Math.max(0, Math.round((now - ts) / 1000)) : null;
+        const stale = serverFlaggedStale || !ts || now - ts > QUOTE_MAX_AGE_MS;
+        return { ltp: px, stale, ageSec };
       }
-      const spot = getUnderlyingSpot(pos.symbol);
-      return spot && spot > 0 ? spot : pos.entryPrice;
+      const up = pos.symbol.toUpperCase();
+      const spotEntry = liveSpotPrices[up];
+      if (spotEntry && Number.isFinite(spotEntry.ltp) && spotEntry.ltp > 0) {
+        const ts = spotEntry.t;
+        const ageSec = ts ? Math.max(0, Math.round((now - ts) / 1000)) : null;
+        const stale = serverFlaggedStale || !ts || now - ts > QUOTE_MAX_AGE_MS;
+        return { ltp: spotEntry.ltp, stale, ageSec };
+      }
+      const fallback = getUnderlyingSpot(pos.symbol);
+      if (fallback && fallback > 0) {
+        return { ltp: fallback, stale: serverFlaggedStale, ageSec: null };
+      }
+      return { ltp: null, stale: true, ageSec: null };
     },
-    [liveOptionPrices, getUnderlyingSpot]
+    [liveOptionPrices, liveOptionTs, liveSpotPrices, serverStaleIds, getUnderlyingSpot]
+  );
+
+  const getPositionLtp = useCallback(
+    (pos: UnifiedPaperPosition): number | null => {
+      return getPositionQuote(pos).ltp;
+    },
+    [getPositionQuote]
   );
 
   const addLog = useCallback((level: PaperLogEntry['level'], message: string) => {
@@ -601,6 +681,24 @@ export function PaperProvider({
 
   const placeOrder: PaperContextValue['placeOrder'] = useCallback(
     (draft) => {
+      if (draft.synthetic) {
+        return { ok: false, error: 'Paper orders are disabled on synthetic/SAMPLE data.' };
+      }
+      if (draft.segment !== 'EQUITY') {
+        const marketGroup = draft.segment === 'INDEX' ? 'INDEX' : 'MCX';
+        const session = getMarketSession(marketGroup);
+        const tsToCheck =
+          draft.quoteTs ??
+          (draft.isOption && draft.contractSymbol
+            ? liveOptionTs[draft.contractSymbol]
+            : liveSpotPrices[draft.symbol.toUpperCase()]?.t);
+        if (session.isOpen && !isQuoteFresh(tsToCheck, QUOTE_MAX_AGE_MS)) {
+          return {
+            ok: false,
+            error: 'Paper order blocked: quote is missing or older than 60s during market hours.',
+          };
+        }
+      }
       if (!Number.isFinite(draft.price) || draft.price <= 0) {
         return { ok: false, error: 'Invalid order price.' };
       }
@@ -695,7 +793,7 @@ export function PaperProvider({
       window.TD?.util?.toast?.(`Paper ${draft.side} filled: ${draft.qty} ${label}`, 'green');
       return { ok: true };
     },
-    [account.cash, getUnderlyingSpot]
+    [account.cash, getUnderlyingSpot, liveOptionTs, liveSpotPrices]
   );
 
   const editBracket = useCallback((posId: string, sl: number | null, target: number | null) => {
@@ -730,11 +828,27 @@ export function PaperProvider({
       setAccount((prev) => {
         const pos = prev.positions.find((p) => p.id === posId);
         if (!pos) return prev;
-        const exitPx = exitOverride && exitOverride > 0 ? exitOverride : getPositionLtp(pos);
+        const q = getPositionQuote(pos);
+        const exitPx = exitOverride && exitOverride > 0 ? exitOverride : q.ltp;
+        if (!exitPx || exitPx <= 0 || (!exitOverride && q.stale)) {
+          const label = pos.contractSymbol || pos.symbol;
+          return {
+            ...prev,
+            logs: [
+              {
+                id: uid(),
+                ts: new Date().toISOString(),
+                level: 'warn' as const,
+                message: `Exit skipped for ${label}: no fresh quote (marked STALE; kept open, never exiting at entry price).`,
+              },
+              ...prev.logs,
+            ].slice(0, 150),
+          };
+        }
         return applyClose(prev, pos, exitPx, reason, exitLogic, guardrailNote).next;
       });
     },
-    [applyClose, getPositionLtp]
+    [applyClose, getPositionQuote]
   );
 
   const squareOffAll = useCallback(
@@ -742,14 +856,33 @@ export function PaperProvider({
       setAccount((prev) => {
         if (!prev.positions.length) return prev;
         let state = prev;
+        let skipped = 0;
         for (const pos of [...prev.positions]) {
-          const exitPx = getPositionLtp(pos);
-          state = applyClose(state, pos, exitPx, reason).next;
+          const q = getPositionQuote(pos);
+          if (!q.ltp || q.ltp <= 0 || q.stale) {
+            skipped++;
+            continue;
+          }
+          state = applyClose(state, pos, q.ltp, reason).next;
+        }
+        if (skipped > 0) {
+          state = {
+            ...state,
+            logs: [
+              {
+                id: uid(),
+                ts: new Date().toISOString(),
+                level: 'warn' as const,
+                message: `Square Off kept ${skipped} STALE position(s) open (no fresh quote available; never exited at entry price).`,
+              },
+              ...state.logs,
+            ].slice(0, 150),
+          };
         }
         return state;
       });
     },
-    [applyClose, getPositionLtp]
+    [applyClose, getPositionQuote]
   );
 
   const clearTradeLog = useCallback(() => {
@@ -836,12 +969,11 @@ export function PaperProvider({
       }
       if (changed) state = { ...state, pendingOrders: remainingPending };
 
-      // Check SL / Target / Time-Stop exits on open positions
+      // Check SL / Target / Time-Stop exits on open positions (ONLY when fresh quote exists)
       for (const pos of [...state.positions]) {
-        const ltp = pos.isOption && pos.contractSymbol
-          ? liveOptionPrices[pos.contractSymbol]
-          : getUnderlyingSpot(pos.symbol);
-        if (!ltp || ltp <= 0) continue;
+        const q = getPositionQuote(pos);
+        if (!q.ltp || q.ltp <= 0 || q.stale) continue;
+        const ltp = q.ltp;
 
         let reason: string | null = null;
         if (pos.side === 'BUY') {
@@ -866,7 +998,7 @@ export function PaperProvider({
       }
       return changed ? state : prev;
     });
-  }, [quoteTickVersion, liveOptionPrices, liveSpotPrices, applyClose, getUnderlyingSpot]);
+  }, [quoteTickVersion, liveOptionPrices, liveSpotPrices, applyClose, getUnderlyingSpot, getPositionQuote]);
 
   // Background F&O 14-symbol live quote poller (every 30s) so position rail & safety net stay live everywhere
   useEffect(() => {
@@ -876,12 +1008,21 @@ export function PaperProvider({
         const resp = await fetch('/api/live/fno-quotes', { cache: 'no-store' });
         if (!resp.ok || !active) return;
         const data = await resp.json();
-        if (data?.quotes && active) {
-          setLiveSpotPrices(data.quotes);
-          setFnoSource(data.source || 'Yahoo/Groww Alternate');
+        if (active) {
+          if (data?.ok && data?.quotes && Object.keys(data.quotes).length > 0) {
+            setLiveSpotPrices((prev) => ({ ...prev, ...data.quotes }));
+            setFnoSource(data.source || 'Groww/Yahoo Live');
+            setFnoFeedError(null);
+          } else {
+            setFnoSource('Unavailable');
+            setFnoFeedError(data?.reason || 'Live F&O/MCX feed unavailable.');
+          }
         }
       } catch {
-        // silent background poll
+        if (active) {
+          setFnoSource('Unavailable');
+          setFnoFeedError('Failed to reach live F&O/MCX quote endpoint.');
+        }
       }
     };
     pull();
@@ -899,24 +1040,30 @@ export function PaperProvider({
               sym: string;
               lp: number;
               pc: number;
+              ts?: number;
               isOption: boolean;
               underlying?: string;
             }>;
           };
           if (!Array.isArray(msg?.ticks) || !msg.ticks.length) return;
+          const now = Date.now();
           const optBatch: Record<string, number> = {};
-          const spotBatch: Record<string, { ltp: number; pct: number; prev: number }> = {};
+          const optTsBatch: Record<string, number> = {};
+          const spotBatch: Record<string, { ltp: number; pct: number; prev: number; t: number }> = {};
           for (const tk of msg.ticks) {
             if (!Number.isFinite(tk.lp) || tk.lp <= 0) continue;
+            const ts = tk.ts && Number.isFinite(tk.ts) ? tk.ts : now;
             if (tk.isOption) {
               optBatch[tk.sym] = tk.lp;
+              optTsBatch[tk.sym] = ts;
             } else {
               const prev = tk.pc ? tk.lp / (1 + tk.pc / 100) : tk.lp;
-              spotBatch[tk.sym] = { ltp: tk.lp, pct: tk.pc || 0, prev };
+              spotBatch[tk.sym] = { ltp: tk.lp, pct: tk.pc || 0, prev, t: ts };
             }
           }
           if (Object.keys(optBatch).length) {
             setLiveOptionPrices((prev) => ({ ...prev, ...optBatch }));
+            setLiveOptionTs((prev) => ({ ...prev, ...optTsBatch }));
           }
           if (Object.keys(spotBatch).length) {
             setLiveSpotPrices((prev) => ({ ...prev, ...spotBatch }));
@@ -962,8 +1109,11 @@ export function PaperProvider({
         });
         if (!resp.ok) return;
         const data = await resp.json();
+        const staleIds = Array.isArray(data.stalePositionIds) ? (data.stalePositionIds as string[]) : [];
+        setServerStaleIds(staleIds);
         setServerSafetyStatus({
           trackedCount: Number(data.trackedCount || 0),
+          staleCount: staleIds.length,
           lastCheckAt: data.lastCheckAt || null,
         });
         if (Array.isArray(data.triggered) && data.triggered.length > 0) {
@@ -971,8 +1121,9 @@ export function PaperProvider({
             let state = prev;
             for (const ev of data.triggered) {
               const pos = state.positions.find((p) => p.id === ev.positionId);
-              if (pos) {
-                state = applyClose(state, pos, Number(ev.exitPrice) || pos.entryPrice, ev.reason).next;
+              const exitPx = Number(ev.exitPrice);
+              if (pos && Number.isFinite(exitPx) && exitPx > 0) {
+                state = applyClose(state, pos, exitPx, ev.reason).next;
               }
             }
             return state;
@@ -987,15 +1138,29 @@ export function PaperProvider({
     return () => clearInterval(timer);
   }, [account.positions, applyClose]);
 
+  const stalePositionIds = useMemo(() => {
+    void quoteTickVersion;
+    const ids = new Set<string>(serverStaleIds);
+    for (const pos of account.positions) {
+      if (getPositionQuote(pos).stale) ids.add(pos.id);
+    }
+    return Array.from(ids);
+  }, [account.positions, serverStaleIds, getPositionQuote, quoteTickVersion]);
+
   const metrics = useMemo(() => {
     void quoteTickVersion;
     let deployed = 0;
     let unrealised = 0;
+    let staleCount = 0;
     for (const pos of account.positions) {
-      const ltp = getPositionLtp(pos);
+      const q = getPositionQuote(pos);
       deployed += pos.entryPrice * pos.qty;
+      if (q.ltp === null || q.stale) {
+        staleCount++;
+        continue;
+      }
       unrealised +=
-        pos.side === 'BUY' ? (ltp - pos.entryPrice) * pos.qty : (pos.entryPrice - ltp) * pos.qty;
+        pos.side === 'BUY' ? (q.ltp - pos.entryPrice) * pos.qty : (pos.entryPrice - q.ltp) * pos.qty;
     }
     const realisedNet = account.trades.reduce((s, t) => s + t.pnl, 0);
     const totalCharges = account.trades.reduce((s, t) => s + (t.charges || 0), 0);
@@ -1005,20 +1170,24 @@ export function PaperProvider({
     const winRate = account.trades.length ? (winners / account.trades.length) * 100 : 0;
     const totalReturnPct =
       account.initialCapital > 0 ? ((equity - account.initialCapital) / account.initialCapital) * 100 : 0;
-    return { deployed, unrealised, realisedNet, totalCharges, equity, marginUtilPct, winRate, totalReturnPct };
-  }, [account, getPositionLtp, quoteTickVersion]);
+    return { deployed, unrealised, realisedNet, totalCharges, equity, marginUtilPct, winRate, totalReturnPct, staleCount };
+  }, [account, getPositionQuote, quoteTickVersion]);
 
   const value: PaperContextValue = {
     account,
     liveOptionPrices,
+    liveOptionTs,
     liveSpotPrices,
     fnoSource,
+    fnoFeedError,
+    stalePositionIds,
     soundSettings,
     setSoundSettings,
     updateLiveSpotPrices,
     updateLiveOptionPrice,
     updateLiveOptionPrices,
     refreshContractLiveQuote,
+    getPositionQuote,
     getPositionLtp,
     getUnderlyingSpot,
     placeOrder,

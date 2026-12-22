@@ -7,16 +7,16 @@ export type AllowedSymbolId =
   | 'BANKNIFTY'
   | 'FINNIFTY'
   | 'SENSEX'
-  | 'CRUDEOIL'
-  | 'CRUDEOILM'
-  | 'NATURALGAS'
-  | 'NATGASMINI'
-  | 'GOLD'
-  | 'GOLDM'
-  | 'SILVER'
-  | 'SILVERM'
-  | 'COPPER'
-  | 'ZINC';
+  | 'MCX_CRUDEOIL'
+  | 'MCX_CRUDEOILM'
+  | 'MCX_NATURALGAS'
+  | 'MCX_NATGASMINI'
+  | 'MCX_GOLD'
+  | 'MCX_GOLDM'
+  | 'MCX_SILVER'
+  | 'MCX_SILVERM'
+  | 'MCX_COPPER'
+  | 'MCX_ZINC';
 
 export interface AllowlistedSymbol {
   id: AllowedSymbolId;
@@ -30,7 +30,6 @@ export interface AllowlistedSymbol {
   defaultLotSize: number;
   strikeStep: number;
   defaultIv: number;
-  fallbackSpot: number;
   // Yahoo futures -> MCX INR conversion parity
   usdToInr?: boolean;
   unitFactor?: number;
@@ -51,7 +50,6 @@ export const SYMBOL_ALLOWLIST: Record<AllowedSymbolId, AllowlistedSymbol> = {
     defaultLotSize: 65,
     strikeStep: 50,
     defaultIv: 0.135,
-    fallbackSpot: 25560,
   },
   BANKNIFTY: {
     id: 'BANKNIFTY',
@@ -65,7 +63,6 @@ export const SYMBOL_ALLOWLIST: Record<AllowedSymbolId, AllowlistedSymbol> = {
     defaultLotSize: 30,
     strikeStep: 100,
     defaultIv: 0.155,
-    fallbackSpot: 62900,
   },
   FINNIFTY: {
     id: 'FINNIFTY',
@@ -79,7 +76,6 @@ export const SYMBOL_ALLOWLIST: Record<AllowedSymbolId, AllowlistedSymbol> = {
     defaultLotSize: 60,
     strikeStep: 50,
     defaultIv: 0.145,
-    fallbackSpot: 28440,
   },
   SENSEX: {
     id: 'SENSEX',
@@ -93,177 +89,166 @@ export const SYMBOL_ALLOWLIST: Record<AllowedSymbolId, AllowlistedSymbol> = {
     defaultLotSize: 20,
     strikeStep: 100,
     defaultIv: 0.135,
-    fallbackSpot: 83280,
   },
-  // MCX Energy
-  CRUDEOIL: {
-    id: 'CRUDEOIL',
+  // MCX Energy (namespaced MCX_* so they never collide with global USD series)
+  MCX_CRUDEOIL: {
+    id: 'MCX_CRUDEOIL',
     displayName: 'MCX Crude Oil',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_ENERGY',
     growwSlug: 'mcx_crudeoil',
-    chartSymbol: 'CRUDEOIL',
+    chartSymbol: 'MCX_CRUDEOIL',
     yahooTicker: 'CL=F',
     defaultLotSize: 100,
     strikeStep: 50,
     defaultIv: 0.36,
-    fallbackSpot: 7550,
     usdToInr: true,
     unitFactor: 1,
     dutyFactor: 1,
   },
-  CRUDEOILM: {
-    id: 'CRUDEOILM',
+  MCX_CRUDEOILM: {
+    id: 'MCX_CRUDEOILM',
     displayName: 'MCX Crude Oil Mini',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_ENERGY',
     growwSlug: 'mcx_crudeoilm',
-    chartSymbol: 'CRUDEOILM',
+    chartSymbol: 'MCX_CRUDEOILM',
     yahooTicker: 'CL=F',
     defaultLotSize: 10,
     strikeStep: 50,
     defaultIv: 0.36,
-    fallbackSpot: 7550,
     usdToInr: true,
     unitFactor: 1,
     dutyFactor: 1,
   },
-  NATURALGAS: {
-    id: 'NATURALGAS',
+  MCX_NATURALGAS: {
+    id: 'MCX_NATURALGAS',
     displayName: 'MCX Natural Gas',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_ENERGY',
     growwSlug: 'mcx_naturalgas',
-    chartSymbol: 'NATURALGAS',
+    chartSymbol: 'MCX_NATURALGAS',
     yahooTicker: 'NG=F',
     defaultLotSize: 1250,
     strikeStep: 5,
     defaultIv: 0.56,
-    fallbackSpot: 324,
     usdToInr: true,
     unitFactor: 1,
     dutyFactor: 1,
   },
-  NATGASMINI: {
-    id: 'NATGASMINI',
+  MCX_NATGASMINI: {
+    id: 'MCX_NATGASMINI',
     displayName: 'MCX NatGas Mini',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_ENERGY',
     growwSlug: 'mcx_natgasmini',
-    chartSymbol: 'NATGASMINI',
+    chartSymbol: 'MCX_NATGASMINI',
     yahooTicker: 'NG=F',
     defaultLotSize: 250,
     strikeStep: 5,
     defaultIv: 0.56,
-    fallbackSpot: 324,
     usdToInr: true,
     unitFactor: 1,
     dutyFactor: 1,
   },
   // MCX Bullion
-  GOLD: {
-    id: 'GOLD',
+  MCX_GOLD: {
+    id: 'MCX_GOLD',
     displayName: 'MCX Gold (10g)',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_BULLION',
     growwSlug: 'mcx_gold',
-    chartSymbol: 'GOLD',
+    chartSymbol: 'MCX_GOLD',
     yahooTicker: 'GC=F',
     defaultLotSize: 100,
     strikeStep: 500,
     defaultIv: 0.17,
-    fallbackSpot: 124660,
     usdToInr: true,
     unitFactor: 10 / 31.1034768,
     dutyFactor: 1.06,
   },
-  GOLDM: {
-    id: 'GOLDM',
+  MCX_GOLDM: {
+    id: 'MCX_GOLDM',
     displayName: 'MCX Gold Mini',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_BULLION',
     growwSlug: 'mcx_goldm',
-    chartSymbol: 'GOLDM',
+    chartSymbol: 'MCX_GOLDM',
     yahooTicker: 'GC=F',
     defaultLotSize: 10,
     strikeStep: 500,
     defaultIv: 0.17,
-    fallbackSpot: 123945,
     usdToInr: true,
     unitFactor: 10 / 31.1034768,
     dutyFactor: 1.06,
   },
-  SILVER: {
-    id: 'SILVER',
+  MCX_SILVER: {
+    id: 'MCX_SILVER',
     displayName: 'MCX Silver (1kg)',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_BULLION',
     growwSlug: 'mcx_silver',
-    chartSymbol: 'SILVER',
+    chartSymbol: 'MCX_SILVER',
     yahooTicker: 'SI=F',
     defaultLotSize: 30,
     strikeStep: 1000,
     defaultIv: 0.25,
-    fallbackSpot: 148800,
     usdToInr: true,
     unitFactor: 1000 / 31.1034768,
     dutyFactor: 1.06,
   },
-  SILVERM: {
-    id: 'SILVERM',
+  MCX_SILVERM: {
+    id: 'MCX_SILVERM',
     displayName: 'MCX Silver Mini',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_BULLION',
     growwSlug: 'mcx_silverm',
-    chartSymbol: 'SILVERM',
+    chartSymbol: 'MCX_SILVERM',
     yahooTicker: 'SI=F',
     defaultLotSize: 5,
     strikeStep: 1000,
     defaultIv: 0.25,
-    fallbackSpot: 150350,
     usdToInr: true,
     unitFactor: 1000 / 31.1034768,
     dutyFactor: 1.06,
   },
   // MCX Base Metals
-  COPPER: {
-    id: 'COPPER',
+  MCX_COPPER: {
+    id: 'MCX_COPPER',
     displayName: 'MCX Copper',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_METAL',
     growwSlug: 'mcx_copper',
-    chartSymbol: 'COPPER',
+    chartSymbol: 'MCX_COPPER',
     yahooTicker: 'HG=F',
     defaultLotSize: 2500,
     strikeStep: 5,
     defaultIv: 0.22,
-    fallbackSpot: 1150,
     usdToInr: true,
     unitFactor: 2.20462262,
     dutyFactor: 1.025,
   },
-  ZINC: {
-    id: 'ZINC',
+  MCX_ZINC: {
+    id: 'MCX_ZINC',
     displayName: 'MCX Zinc',
     exchange: 'MCX',
     marketGroup: 'MCX',
     segment: 'MCX_METAL',
     growwSlug: 'mcx_zinc',
-    chartSymbol: 'ZINC',
+    chartSymbol: 'MCX_ZINC',
     yahooTicker: 'HG=F',
     defaultLotSize: 5000,
     strikeStep: 2.5,
     defaultIv: 0.21,
-    fallbackSpot: 355,
     usdToInr: true,
     unitFactor: 0.725,
     dutyFactor: 1.025,
@@ -452,6 +437,8 @@ export interface NormalizedOptionChain {
   netPeMinusCeOiChg: number;
   pcr: number;
   updatedAt: string;
+  synthetic?: boolean;
+  reason?: string;
   rows: NormalizedChainRow[];
 }
 
@@ -708,7 +695,10 @@ async function fetchYahooUsdInr(forceFresh = false): Promise<number> {
   } catch {
     // ignore
   }
-  return usdInrCache?.data ?? 85.4;
+  if (usdInrCache && Date.now() - usdInrCache.fetchedAt < 5 * 60_000) {
+    return usdInrCache.data;
+  }
+  throw new Error('Live USD/INR FX rate unavailable from Yahoo Finance');
 }
 
 async function fetchYahooQuoteAndCandles(
@@ -814,22 +804,23 @@ function buildIndexLeg(
   expiry: string
 ): OptionLegQuote {
   const rawLtp = Number(item?.ltp ?? 0);
-  const ltp = rawLtp > 0 ? rawLtp : bsPrice(spot, strike, tYears, spec.defaultIv, type);
+  const ltp = Number.isFinite(rawLtp) && rawLtp > 0 ? rawLtp : 0;
   const close = Number(item?.close ?? ltp) || ltp;
-  const chg = Number(item?.dayChange ?? ltp - close);
-  const chgPct = Number(item?.dayChangePerc ?? (close > 0 ? ((ltp - close) / close) * 100 : 0));
-  const { bid, ask } = syntheticBidAsk(ltp);
+  const chg = Number(item?.dayChange ?? (ltp > 0 ? ltp - close : 0));
+  const chgPct = Number(item?.dayChangePerc ?? (close > 0 && ltp > 0 ? ((ltp - close) / close) * 100 : 0));
+  const { bid, ask } = ltp > 0 ? syntheticBidAsk(ltp) : { bid: 0, ask: 0 };
   const itemLot = Number(item?.marketLot || lotSize) || lotSize;
   const oi = Math.round(Number(item?.openInterest || 0) * itemLot);
   const prevOi = Math.round(Number(item?.prevOpenInterest || 0) * itemLot);
   const oiChg = oi - prevOi;
   const volume = Math.round(Number(item?.volume || 0)); // volume is already share qty
-  const ivDec = solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv);
-  const greeks = bsGreeks(spot, strike, tYears, ivDec, type);
+  const ivDec = ltp > 0 ? solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv) : 0;
+  const greeks = ltp > 0 ? bsGreeks(spot, strike, tYears, ivDec, type) : { delta: 0, gamma: 0, theta: 0, vega: 0 };
   const token = String(item?.token || `${strike}${type}`);
   const contractSymbol = String(item?.growwContractId || `${spec.id}${expiry.replace(/-/g, '')}${strike}${type}`);
 
-  cacheContract({
+  if (ltp > 0) {
+    cacheContract({
     key: `${spec.exchange}|${token}`,
     symbol: spec.id,
     exchange: spec.exchange,
@@ -844,8 +835,9 @@ function buildIndexLeg(
     vol: volume,
     oi,
     lotSize: itemLot,
-    updatedAt: Date.now(),
-  });
+      updatedAt: Date.now(),
+    });
+  }
 
   return {
     token,
@@ -884,7 +876,8 @@ async function fetchGrowwIndexChain(
   const data = await fetchJsonWithTimeout<GrowwIndexResponse>(url, JSON_TIMEOUT_MS);
   const dto = data?.optionChain?.expiryDetailsDto;
   const expiryDates = Array.isArray(dto?.expiryDates) ? dto.expiryDates.filter((d) => EXPIRY_RE.test(d)) : [];
-  const activeExpiry = expiry || dto?.currentExpiry || expiryDates[0] || new Date().toISOString().slice(0, 10);
+  const activeExpiry = expiry || dto?.currentExpiry || expiryDates[0] || '';
+  if (!activeExpiry) throw new Error(`Groww index expiry missing for ${spec.id}`);
   const spot = Number(data?.livePrice?.value || 0);
   if (!spot || !Number.isFinite(spot)) throw new Error(`Groww index spot missing for ${spec.id}`);
   const spotPrevClose = Number(data?.livePrice?.close || spot) || spot;
@@ -930,6 +923,7 @@ async function fetchGrowwIndexChain(
     dteDays,
     lotSize,
     sourceLabel: 'Groww Live',
+    synthetic: false,
     ...agg,
     updatedAt: new Date().toISOString(),
     rows,
@@ -999,11 +993,11 @@ function buildMcxLeg(
   expiry: string
 ): OptionLegQuote {
   const rawLtp = Number(item?.liveData?.ltp ?? 0);
-  const ltp = rawLtp > 0 ? rawLtp : bsPrice(spot, strike, tYears, spec.defaultIv, type);
+  const ltp = Number.isFinite(rawLtp) && rawLtp > 0 ? rawLtp : 0;
   const close = Number(item?.liveData?.close ?? ltp) || ltp;
-  const chg = Number(item?.liveData?.dayChange ?? ltp - close);
-  const chgPct = Number(item?.liveData?.dayChangePerc ?? (close > 0 ? ((ltp - close) / close) * 100 : 0));
-  const { bid, ask } = syntheticBidAsk(ltp);
+  const chg = Number(item?.liveData?.dayChange ?? (ltp > 0 ? ltp - close : 0));
+  const chgPct = Number(item?.liveData?.dayChangePerc ?? (close > 0 && ltp > 0 ? ((ltp - close) / close) * 100 : 0));
+  const { bid, ask } = ltp > 0 ? syntheticBidAsk(ltp) : { bid: 0, ask: 0 };
   const legLot = Number(item?.marketLot || lotSize) || lotSize;
   const oi = Math.round(Number(item?.liveData?.oi || 0) * legLot);
   const prevOi = Math.round(Number(item?.liveData?.prevOI || 0) * legLot);
@@ -1013,17 +1007,20 @@ function buildMcxLeg(
   const g = item?.greeks;
   const hasNativeGreeks = g && typeof g.delta === 'number' && Number.isFinite(g.delta);
   const nativeIvPct = hasNativeGreeks && typeof g.iv === 'number' && g.iv > 0 ? g.iv : null;
-  const ivDec = nativeIvPct
-    ? nativeIvPct > 3
-      ? nativeIvPct / 100
-      : nativeIvPct
-    : solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv);
-  const fallbackG = bsGreeks(spot, strike, tYears, ivDec, type);
+  const ivDec = ltp <= 0
+    ? 0
+    : nativeIvPct
+      ? nativeIvPct > 3
+        ? nativeIvPct / 100
+        : nativeIvPct
+      : solveImpliedVolatility(ltp, spot, strike, tYears, type, spec.defaultIv);
+  const fallbackG = ltp > 0 ? bsGreeks(spot, strike, tYears, ivDec, type) : { delta: 0, gamma: 0, theta: 0, vega: 0 };
 
   const token = String(item?.token || `${strike}${type}`);
-  const contractSymbol = String(item?.growwContractId || `MCX_${spec.id}${expiry.replace(/-/g, '')}${strike}${type}`);
+  const contractSymbol = String(item?.growwContractId || `${spec.id}${expiry.replace(/-/g, '')}${strike}${type}`);
 
-  cacheContract({
+  if (ltp > 0) {
+    cacheContract({
     key: `MCX|${token}`,
     symbol: spec.id,
     exchange: 'MCX',
@@ -1038,8 +1035,9 @@ function buildMcxLeg(
     vol: volume,
     oi,
     lotSize: legLot,
-    updatedAt: Date.now(),
-  });
+      updatedAt: Date.now(),
+    });
+  }
 
   return {
     token,
@@ -1092,7 +1090,8 @@ async function fetchGrowwMcxChain(
   const expiryDates = Array.isArray(aggDetails?.expiryDates)
     ? aggDetails.expiryDates.filter((d) => EXPIRY_RE.test(d))
     : [];
-  const activeExpiry = expiry || aggDetails?.currentExpiry || expiryDates[0] || new Date().toISOString().slice(0, 10);
+  const activeExpiry = expiry || aggDetails?.currentExpiry || expiryDates[0] || '';
+  if (!activeExpiry) throw new Error(`Groww MCX expiry missing for ${spec.id}`);
   const lotSize = Number(aggDetails?.lotSize || spec.defaultLotSize) || spec.defaultLotSize;
   const dteDays = computeDteDays(activeExpiry);
   const tYears = Math.max(dteDays / 365, 1 / 3650);
@@ -1131,14 +1130,32 @@ async function fetchGrowwMcxChain(
     dteDays,
     lotSize,
     sourceLabel: 'Groww MCX Live',
+    synthetic: false,
     ...agg,
     updatedAt: new Date().toISOString(),
     rows,
   };
 }
 
-// --- Yahoo Futures Parity / BS Fallback Option Chain ---
-function generateFallbackExpiries(marketGroup: 'INDEX' | 'MCX'): string[] {
+// --- Sample-only simulation (STRICTLY mode=sample, flagged synthetic:true) ---
+const SAMPLE_ONLY_SPOTS: Record<AllowedSymbolId, number> = {
+  NIFTY: 25000,
+  BANKNIFTY: 54000,
+  FINNIFTY: 25000,
+  SENSEX: 82000,
+  MCX_CRUDEOIL: 6500,
+  MCX_CRUDEOILM: 6500,
+  MCX_NATURALGAS: 280,
+  MCX_NATGASMINI: 280,
+  MCX_GOLD: 95000,
+  MCX_GOLDM: 95000,
+  MCX_SILVER: 105000,
+  MCX_SILVERM: 105000,
+  MCX_COPPER: 900,
+  MCX_ZINC: 290,
+};
+
+function generateSampleExpiries(marketGroup: 'INDEX' | 'MCX'): string[] {
   const out: string[] = [];
   const d = new Date();
   for (let i = 1; i <= 4; i++) {
@@ -1148,73 +1165,32 @@ function generateFallbackExpiries(marketGroup: 'INDEX' | 'MCX'): string[] {
   return out;
 }
 
-async function buildYahooFallbackChain(
+function buildSampleChain(
   spec: AllowlistedSymbol,
   expiry: string | undefined,
-  count: number,
-  reasonLabel: string
-): Promise<NormalizedOptionChain> {
-  let spot = spec.fallbackSpot;
-  let prevClose = spec.fallbackSpot;
-  let usdInr = 85.4;
-
-  try {
-    const [yq, fx] = await Promise.all([
-      fetchYahooQuoteAndCandles(spec.yahooTicker, 15),
-      spec.usdToInr ? fetchYahooUsdInr() : Promise.resolve(1),
-    ]);
-    usdInr = fx;
-    if (yq.spot > 0) {
-      const mult = spec.usdToInr ? usdInr * (spec.unitFactor || 1) * (spec.dutyFactor || 1) : 1;
-      spot = Number((yq.spot * mult).toFixed(2));
-      prevClose = Number(((yq.prevClose || yq.spot) * mult).toFixed(2));
-    }
-  } catch {
-    // keep default fallback spot
-  }
-
-  const expiryDates = generateFallbackExpiries(spec.marketGroup);
+  count: number
+): NormalizedOptionChain {
+  const spot = SAMPLE_ONLY_SPOTS[spec.id];
+  const prevClose = spot;
+  const expiryDates = generateSampleExpiries(spec.marketGroup);
   const activeExpiry = expiry || expiryDates[0];
   const dteDays = computeDteDays(activeExpiry);
   const tYears = Math.max(dteDays / 365, 1 / 3650);
   const atm = Math.round(spot / spec.strikeStep) * spec.strikeStep;
   const safeCount = Math.max(3, Math.min(25, Math.floor(count || 10)));
-  const dayChg = Number((spot - prevClose).toFixed(2));
-  const dayChgPct = prevClose > 0 ? Number(((dayChg / prevClose) * 100).toFixed(2)) : 0;
 
   const rows: NormalizedChainRow[] = [];
   for (let i = -safeCount; i <= safeCount; i++) {
     const strike = Number((atm + i * spec.strikeStep).toFixed(2));
     const smile = spec.defaultIv * (1 + Math.abs(i) * 0.025);
-    const makeFbLeg = (type: 'CE' | 'PE'): OptionLegQuote => {
+    const makeLeg = (type: 'CE' | 'PE'): OptionLegQuote => {
       const ltp = Number(bsPrice(spot, strike, tYears, smile, type).toFixed(2));
       const { bid, ask } = syntheticBidAsk(ltp);
       const greeks = bsGreeks(spot, strike, tYears, smile, type);
-      const prevLtp = Number(bsPrice(prevClose, strike, tYears + 1 / 365, smile, type).toFixed(2));
-      const chg = Number((ltp - prevLtp).toFixed(2));
-      const chgPct = prevLtp > 0 ? Number(((chg / prevLtp) / 1 * 100).toFixed(2)) : 0;
       const dist = Math.abs(i);
       const oi = Math.round(Math.max(500, 12000 / (1 + dist * 0.45)) * spec.defaultLotSize);
-      const oiChg = Math.round(oi * (type === 'PE' ? dayChgPct : -dayChgPct) * 0.04);
-      const token = `FB${spec.id}${strike}${type}`;
-      const contractSymbol = `${spec.id}${activeExpiry.replace(/-/g, '')}${strike}${type}`;
-      cacheContract({
-        key: `${spec.exchange}|${token}`,
-        symbol: spec.id,
-        exchange: spec.exchange,
-        token,
-        contractSymbol,
-        strike,
-        type,
-        expiry: activeExpiry,
-        dteYears: tYears,
-        iv: smile,
-        ltp,
-        vol: Math.round(oi * 0.35),
-        oi,
-        lotSize: spec.defaultLotSize,
-        updatedAt: Date.now(),
-      });
+      const token = `SAMPLE_${spec.id}_${strike}_${type}`;
+      const contractSymbol = `SAMPLE ${spec.id} ${activeExpiry.replace(/-/g, '')} ${strike} ${type}`;
       return {
         token,
         exchange: spec.exchange,
@@ -1222,24 +1198,24 @@ async function buildYahooFallbackChain(
         strike,
         type,
         ltp,
-        close: prevLtp,
-        chg,
-        chgPct,
+        close: ltp,
+        chg: 0,
+        chgPct: 0,
         bid,
         ask,
         oi,
-        prevOi: Math.max(0, oi - oiChg),
-        oiChg,
+        prevOi: oi,
+        oiChg: 0,
         volume: Math.round(oi * 0.35),
         iv: Number((smile * 100).toFixed(2)),
         delta: greeks.delta,
         gamma: greeks.gamma,
         theta: greeks.theta,
         vega: greeks.vega,
-        buildup: classifyBuildup(type, chg, oiChg),
+        buildup: 'Long Buildup',
       };
     };
-    rows.push({ strike, isAtm: strike === atm, ce: makeFbLeg('CE'), pe: makeFbLeg('PE') });
+    rows.push({ strike, isAtm: strike === atm, ce: makeLeg('CE'), pe: makeLeg('PE') });
   }
 
   const agg = computeChainAggregates(rows, spot);
@@ -1250,18 +1226,67 @@ async function buildYahooFallbackChain(
     marketGroup: spec.marketGroup,
     spot,
     spotPrevClose: prevClose,
-    dayChg,
-    dayChgPct,
+    dayChg: 0,
+    dayChgPct: 0,
     atm,
     expiry: activeExpiry,
     expiryLabel: formatExpiryLabel(activeExpiry),
     expiryDates,
     dteDays,
     lotSize: spec.defaultLotSize,
-    sourceLabel: reasonLabel,
+    sourceLabel: 'SAMPLE Simulation (Synthetic)',
+    synthetic: true,
     ...agg,
     updatedAt: new Date().toISOString(),
     rows,
+  };
+}
+
+// Yahoo spot-only response (NO invented OI, volume, or expiry dates!)
+async function fetchYahooSpotOnlyChain(spec: AllowlistedSymbol): Promise<NormalizedOptionChain> {
+  const [yq, fx] = await Promise.all([
+    fetchYahooQuoteAndCandles(spec.yahooTicker, 15),
+    spec.usdToInr ? fetchYahooUsdInr() : Promise.resolve(1),
+  ]);
+  if (!yq.spot || !Number.isFinite(yq.spot) || yq.spot <= 0) {
+    throw new Error(`Yahoo feed returned no valid spot price for ${spec.id}`);
+  }
+  const mult = spec.usdToInr ? fx * (spec.unitFactor || 1) * (spec.dutyFactor || 1) : 1;
+  const spot = Number((yq.spot * mult).toFixed(2));
+  const prevClose = Number(((yq.prevClose || yq.spot) * mult).toFixed(2));
+  const dayChg = Number((spot - prevClose).toFixed(2));
+  const dayChgPct = prevClose > 0 ? Number(((dayChg / prevClose) * 100).toFixed(2)) : 0;
+  const atm = Math.round(spot / spec.strikeStep) * spec.strikeStep;
+
+  return {
+    symbol: spec.id,
+    displayName: spec.displayName,
+    exchange: spec.exchange,
+    marketGroup: spec.marketGroup,
+    spot,
+    spotPrevClose: prevClose,
+    dayChg,
+    dayChgPct,
+    atm,
+    expiry: '',
+    expiryLabel: 'Unavailable',
+    expiryDates: [],
+    dteDays: 0,
+    lotSize: spec.defaultLotSize,
+    sourceLabel: spec.marketGroup === 'MCX' ? 'Yahoo Futures Parity (Spot Only)' : 'Yahoo Spot Only',
+    synthetic: false,
+    reason: 'Live option chain OI, volume, and expiries require Groww feed.',
+    maxPainStrike: 0,
+    callWallStrike: 0,
+    putWallStrike: 0,
+    maxCeOi: 0,
+    maxPeOi: 0,
+    totalCeOi: 0,
+    totalPeOi: 0,
+    netPeMinusCeOiChg: 0,
+    pcr: 0,
+    updatedAt: new Date().toISOString(),
+    rows: [],
   };
 }
 
@@ -1287,34 +1312,25 @@ export async function getOptionChain(
 
   let chain: NormalizedOptionChain;
   if (mode === 'sample') {
-    chain = await buildYahooFallbackChain(spec, expiry, count, 'Sample BS Simulation');
+    chain = buildSampleChain(spec, expiry, count);
   } else if (mode === 'yahoo') {
-    chain = await buildYahooFallbackChain(
-      spec,
-      expiry,
-      count,
-      spec.marketGroup === 'MCX' ? 'Yahoo Futures Parity (INR + Duty)' : 'Yahoo Spot + BS Pricing'
-    );
+    chain = await fetchYahooSpotOnlyChain(spec);
   } else {
     try {
       chain =
         spec.marketGroup === 'INDEX'
           ? await fetchGrowwIndexChain(spec, expiry, count)
           : await fetchGrowwMcxChain(spec, expiry, count);
-    } catch {
-      chain = await buildYahooFallbackChain(
-        spec,
-        expiry,
-        count,
-        spec.marketGroup === 'MCX'
-          ? 'Yahoo Futures Parity (Groww Fallback)'
-          : 'Yahoo Spot + BS (Groww Fallback)'
-      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : 'Groww feed unavailable';
+      throw new Error(`Live Groww option chain unavailable for ${spec.id}: ${reason}`);
     }
   }
 
   chainCache.set(cacheKey, { data: chain, fetchedAt: Date.now() });
-  emitTicksFromChain(chain);
+  if (!chain.synthetic && chain.rows.length > 0) {
+    emitTicksFromChain(chain);
+  }
   return chain;
 }
 
@@ -1322,8 +1338,11 @@ export async function getExpiries(
   symbolRaw: string,
   mode: FeedMode = 'groww',
   forceFresh = false
-): Promise<{ symbol: AllowedSymbolId; exchange: string; lotSize: number; currentExpiry: string; expiries: string[]; sourceLabel: string }> {
+): Promise<{ symbol: AllowedSymbolId; exchange: string; lotSize: number; currentExpiry: string; expiries: string[]; sourceLabel: string; synthetic: boolean }> {
   const chain = await getOptionChain(symbolRaw, { count: 4, mode, forceFresh });
+  if (!chain.expiryDates.length) {
+    throw new Error(`No live expiry dates available for ${chain.symbol} (${chain.reason || 'feed unavailable'})`);
+  }
   return {
     symbol: chain.symbol,
     exchange: chain.exchange,
@@ -1331,6 +1350,7 @@ export async function getExpiries(
     currentExpiry: chain.expiry,
     expiries: chain.expiryDates,
     sourceLabel: chain.sourceLabel,
+    synthetic: Boolean(chain.synthetic),
   };
 }
 
@@ -1380,12 +1400,21 @@ export async function getCandles(
     expiry?: string;
     forceFresh?: boolean;
   } = {}
-): Promise<{ symbol: AllowedSymbolId; interval: string; sourceLabel: string; candles: CandleBar[]; contract?: string }> {
+): Promise<{ symbol: AllowedSymbolId; interval: string; sourceLabel: string; synthetic?: boolean; candles: CandleBar[]; contract?: string }> {
   const spec = resolveAllowedSymbol(symbolRaw);
   if (!spec) throw new Error(`Symbol not in allowlist: ${symbolRaw}`);
 
   const intervalMin = parseIntervalMinutes(opts.interval);
   const mode: FeedMode = opts.mode === 'yahoo' || opts.mode === 'sample' ? opts.mode : 'groww';
+  if (mode === 'sample') {
+    return {
+      symbol: spec.id,
+      interval: `${intervalMin}m`,
+      sourceLabel: 'SAMPLE Simulation (Synthetic)',
+      synthetic: true,
+      candles: [],
+    };
+  }
   const cacheKey = `${spec.id}|${intervalMin}|${mode}`;
   let underlyingBars: CandleBar[] = [];
   let sourceLabel = 'Groww Live';
@@ -1580,7 +1609,7 @@ let pollerTimer: NodeJS.Timeout | null = null;
 let pollerLastAt: string | null = null;
 let pollerRunning = false;
 let pollerIntervalSec = 15;
-const pollerSymbols = new Set<AllowedSymbolId>(['NIFTY', 'BANKNIFTY', 'CRUDEOIL', 'GOLD']);
+const pollerSymbols = new Set<AllowedSymbolId>(['NIFTY', 'BANKNIFTY', 'MCX_CRUDEOIL', 'MCX_GOLD']);
 
 export function getIstMarketState() {
   const ist = new Date(Date.now() + 19_800_000);
@@ -1673,17 +1702,26 @@ export async function refreshContractLiveQuote(params: {
   ask: number;
   spot: number;
   sourceLabel: string;
+  synthetic?: boolean;
+  updatedAt?: string;
   contractSymbol?: string;
   token?: string;
 }> {
   const spec = resolveAllowedSymbol(params.symbol);
   if (!spec) throw new Error(`Symbol not in allowlist: ${params.symbol}`);
+  const mode = params.mode || 'groww';
+  if (mode === 'sample') {
+    throw new Error('Live contract quote is disabled in sample mode.');
+  }
   const chain = await getOptionChain(spec.id, {
     expiry: params.expiry,
     count: 15,
-    mode: params.mode || 'groww',
+    mode,
     forceFresh: true, // bypass cache strictly before execution / bracket check
   });
+  if (chain.synthetic) {
+    throw new Error('Synthetic data cannot be used for live execution.');
+  }
 
   if (params.contractSymbol || (params.strike && params.type)) {
     const upSym = params.contractSymbol?.trim().toUpperCase();
@@ -1704,12 +1742,19 @@ export async function refreshContractLiveQuote(params: {
             ask: leg.ask,
             spot: chain.spot,
             sourceLabel: chain.sourceLabel,
+            synthetic: false,
+            updatedAt: chain.updatedAt,
             contractSymbol: leg.contractSymbol,
             token: leg.token,
           };
         }
       }
     }
+    throw new Error(`Contract not found in live chain for ${spec.id}`);
+  }
+
+  if (!chain.spot || chain.spot <= 0) {
+    throw new Error(`No valid live spot quote for ${spec.id}`);
   }
 
   return {
@@ -1720,22 +1765,26 @@ export async function refreshContractLiveQuote(params: {
     ask: Number((chain.spot * 1.0001).toFixed(2)),
     spot: chain.spot,
     sourceLabel: chain.sourceLabel,
+    synthetic: false,
+    updatedAt: chain.updatedAt,
   };
 }
 
-// Fetch all 14 spots directly from Groww (fallback Yahoo parity)
+// Fetch all 14 live spots directly from Groww (never invents fallback spots)
 export async function getAll14GrowwQuotes(forceFresh = false): Promise<{
   ok: boolean;
   source: string;
+  reason?: string;
   liveCount: number;
-  quotes: Record<string, { ltp: number; prev: number; chg: number; pct: number; lotSize: number; sourceLabel: string; t: number }>;
+  quotes: Record<string, { ltp: number; prev: number; chg: number; pct: number; lotSize: number; sourceLabel: string; t: number; synthetic: false }>;
 }> {
-  const quotes: Record<string, { ltp: number; prev: number; chg: number; pct: number; lotSize: number; sourceLabel: string; t: number }> = {};
+  const quotes: Record<string, { ltp: number; prev: number; chg: number; pct: number; lotSize: number; sourceLabel: string; t: number; synthetic: false }> = {};
   let growwCount = 0;
 
   await Promise.allSettled(
     ALLOWED_SYMBOL_IDS.map(async (id) => {
       const chain = await getOptionChain(id, { count: 4, mode: 'groww', forceFresh });
+      if (chain.synthetic || !chain.spot || chain.spot <= 0) return;
       if (chain.sourceLabel.includes('Groww Live') || chain.sourceLabel.includes('Groww MCX Live')) {
         growwCount++;
       }
@@ -1746,15 +1795,27 @@ export async function getAll14GrowwQuotes(forceFresh = false): Promise<{
         pct: chain.dayChgPct,
         lotSize: chain.lotSize,
         sourceLabel: chain.sourceLabel,
-        t: Date.now(),
+        t: Date.parse(chain.updatedAt) || Date.now(),
+        synthetic: false,
       };
     })
   );
 
+  const liveCount = Object.keys(quotes).length;
+  if (liveCount === 0) {
+    return {
+      ok: false,
+      source: 'Unavailable',
+      reason: 'All Groww live fetches failed; no live quotes returned.',
+      liveCount: 0,
+      quotes: {},
+    };
+  }
+
   return {
-    ok: Object.keys(quotes).length > 0,
-    source: growwCount > 0 ? `Groww Live (${growwCount}/14)` : 'Yahoo Futures Fallback',
-    liveCount: Object.keys(quotes).length,
+    ok: true,
+    source: `Groww Live (${growwCount}/${ALLOWED_SYMBOL_IDS.length})`,
+    liveCount,
     quotes,
   };
 }

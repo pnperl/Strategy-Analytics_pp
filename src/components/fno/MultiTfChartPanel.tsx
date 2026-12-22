@@ -86,17 +86,23 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
             if (activeOptionLeg.exchange) qs.set('exchange', activeOptionLeg.exchange);
           }
           const resp = await fetch(`/api/candles?${qs.toString()}`, { cache: 'no-store' });
-          if (resp.ok && !cancelled) {
-            const data = await resp.json();
-            if (Array.isArray(data.candles) && data.candles.length >= 15) {
+          const data = await resp.json().catch(() => null);
+          if (!cancelled) {
+            if (resp.ok && data?.ok && !data?.synthetic && Array.isArray(data.candles) && data.candles.length >= 5) {
               setRawCandles(data.candles);
               setCandleSource(data.sourceLabel || 'Groww Live');
-              return;
+            } else {
+              setRawCandles([]);
+              setCandleSource(`Unavailable (${data?.reason || data?.error || 'Live candles failed'})`);
             }
           }
         } catch {
-          // fallback below
+          if (!cancelled) {
+            setRawCandles([]);
+            setCandleSource('Unavailable (Live candle fetch failed)');
+          }
         }
+        return;
       }
       if (!cancelled) {
         if (activeOptionLeg) {
@@ -111,7 +117,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
               activeOptionLeg.chgPct
             )
           );
-          setCandleSource('Contract Series (Fallback)');
+          setCandleSource('SAMPLE Contract Series (Synthetic)');
         } else {
           const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
           setRawCandles(
@@ -124,7 +130,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
               dayChgPct
             )
           );
-          setCandleSource('Sample Intraday');
+          setCandleSource('SAMPLE Intraday (Synthetic)');
         }
       }
     };

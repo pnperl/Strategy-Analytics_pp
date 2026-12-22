@@ -7,6 +7,7 @@ import {
   type OptionChainSnapshot,
   type OptionLeg,
   FNO_SYMBOLS,
+  QUOTE_MAX_AGE_MS,
   buildOptionChain,
   computeVerifiedMultiTfSr,
   detectOiAnomalies,
@@ -16,6 +17,7 @@ import {
   getAvailableExpiries,
   getFnoSpec,
   getMarketSession,
+  isQuoteFresh,
   scoreMultiFactorDirection,
   selectActiveExpiry,
   evaluateEntryGuardrails,
@@ -71,6 +73,7 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
   const [liveExpiries, setLiveExpiries] = useState<string[]>([]);
   const [liveCandles15m, setLiveCandles15m] = useState<Candle[] | null>(null);
   const [chainLoading, setChainLoading] = useState(false);
+  const [feedError, setFeedError] = useState<string | null>(null);
 
   const spec = useMemo(() => getFnoSpec(selectedId), [selectedId]);
   const session = useMemo(() => getMarketSession(spec.marketGroup), [spec.marketGroup, tickSeed]);
@@ -80,11 +83,17 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
     [spec, preferredExpiry, account.algo.autoRollLowDte]
   );
 
-  // Fetch real live Groww option chain & 15m candles from server
+  // Fetch live Groww option chain & 15m candles from server (never fakes live data on failure)
   useEffect(() => {
     let cancelled = false;
     const mode = liveFeedEnabled ? 'groww' : 'sample';
     setChainLoading(true);
+    setFeedError(null);
+    if (liveFeedEnabled) {
+      setLiveChain(null);
+      setLiveExpiries([]);
+      setLiveCandles15m(null);
+    }
 
     const fetchChainAndCandles = async () => {
       try {
@@ -96,64 +105,81 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
           fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=15m&mode=${mode}`, { cache: 'no-store' }),
         ]);
         if (cancelled) return;
-        if (cResp.ok) {
-          const d = await cResp.json();
-          if (d?.ok && Array.isArray(d.rows) && d.rows.length > 0) {
-            const totalCeOiChg = d.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
-            const totalPeOiChg = d.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
-            const snap: OptionChainSnapshot = {
-              symbol: d.symbol,
-              spec: { ...spec, lotSize: Number(d.lotSize) || spec.lotSize },
-              spot: Number(d.spot) || spec.defaultSpot,
-              prevClose: Number(d.spotPrevClose) || Number(d.spot) || spec.defaultSpot,
-              dayChgPct: Number(d.dayChgPct) || 0,
-              expiry: {
-                dateIso: d.expiry,
-                label: d.expiryLabel || d.expiry,
-                shortLabel: d.expiryLabel || d.expiry,
-                dte: Number(d.dteDays) || 5,
-                isLowDte: Number(d.dteDays) <= 2,
-              },
-              source: d.sourceLabel || 'Groww Live',
-              updatedAt: d.updatedAt || new Date().toISOString(),
-              atmStrike: Number(d.atm) || Number(d.spot),
-              rows: d.rows.map((r: { strike: number; isAtm: boolean; ce: OptionLeg; pe: OptionLeg }) => ({
-                strike: r.strike,
-                isAtm: r.isAtm,
-                ce: r.ce,
-                pe: r.pe,
-              })),
-              totalCeOi: Number(d.totalCeOi) || 0,
-              totalPeOi: Number(d.totalPeOi) || 0,
-              totalCeOiChg,
-              totalPeOiChg,
-              pcr: Number(d.pcr) || 1,
-              oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 1,
-              netPeMinusCeOiChg: Number(d.netPeMinusCeOiChg) || 0,
-              maxPainStrike: Number(d.maxPainStrike) || Number(d.atm),
-              callWallStrike: Number(d.callWallStrike) || Number(d.atm),
-              putWallStrike: Number(d.putWallStrike) || Number(d.atm),
-              maxCeOi: Number(d.maxCeOi) || 0,
-              maxPeOi: Number(d.maxPeOi) || 0,
-              freshCallWriteStrikes: d.rows.filter((r: { ce: { buildup: string } }) => r.ce.buildup === 'Call Writing').slice(0, 3).map((r: { strike: number }) => r.strike),
-              freshPutWriteStrikes: d.rows.filter((r: { pe: { buildup: string } }) => r.pe.buildup === 'Put Writing').slice(0, 3).map((r: { strike: number }) => r.strike),
-            };
-            setLiveChain(snap);
-            if (Array.isArray(d.expiryDates)) setLiveExpiries(d.expiryDates);
+        const d = await cResp.json().catch(() => null);
+        if (cResp.ok && d?.ok && Array.isArray(d.rows) && d.rows.length > 0) {
+          const isSynth = Boolean(d.synthetic) || mode === 'sample';
+          const totalCeOiChg = d.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
+          const totalPeOiChg = d.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
+          const spotNum = Number(d.spot);
+          if (!Number.isFinite(spotNum) || spotNum <= 0) {
+            setFeedError(`Invalid spot price returned for ${spec.id}`);
+            return;
+          }
+          const snap: OptionChainSnapshot = {
+            symbol: d.symbol,
+            spec: { ...spec, lotSize: Number(d.lotSize) || spec.lotSize },
+            spot: spotNum,
+            prevClose: Number(d.spotPrevClose) || spotNum,
+            dayChgPct: Number(d.dayChgPct) || 0,
+            expiry: {
+              dateIso: d.expiry,
+              label: d.expiryLabel || d.expiry,
+              shortLabel: d.expiryLabel || d.expiry,
+              dte: Number(d.dteDays) || 0,
+              isLowDte: Number(d.dteDays) <= 2,
+            },
+            source: isSynth ? 'SAMPLE Simulation (Synthetic)' : d.sourceLabel || 'Groww Live',
+            synthetic: isSynth,
+            updatedAt: d.updatedAt || new Date().toISOString(),
+            atmStrike: Number(d.atm) || spotNum,
+            rows: d.rows.map((r: { strike: number; isAtm: boolean; ce: OptionLeg; pe: OptionLeg }) => ({
+              strike: r.strike,
+              isAtm: r.isAtm,
+              ce: r.ce,
+              pe: r.pe,
+            })),
+            totalCeOi: Number(d.totalCeOi) || 0,
+            totalPeOi: Number(d.totalPeOi) || 0,
+            totalCeOiChg,
+            totalPeOiChg,
+            pcr: Number(d.pcr) || 0,
+            oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 0,
+            netPeMinusCeOiChg: Number(d.netPeMinusCeOiChg) || 0,
+            maxPainStrike: Number(d.maxPainStrike) || 0,
+            callWallStrike: Number(d.callWallStrike) || 0,
+            putWallStrike: Number(d.putWallStrike) || 0,
+            maxCeOi: Number(d.maxCeOi) || 0,
+            maxPeOi: Number(d.maxPeOi) || 0,
+            freshCallWriteStrikes: d.rows.filter((r: { ce: { buildup: string } }) => r.ce.buildup === 'Call Writing').slice(0, 3).map((r: { strike: number }) => r.strike),
+            freshPutWriteStrikes: d.rows.filter((r: { pe: { buildup: string } }) => r.pe.buildup === 'Put Writing').slice(0, 3).map((r: { strike: number }) => r.strike),
+          };
+          setLiveChain(snap);
+          setFeedError(null);
+          if (Array.isArray(d.expiryDates)) setLiveExpiries(d.expiryDates);
+          if (!isSynth) {
             updateLiveSpotPrices(
-              { [spec.id]: { ltp: snap.spot, pct: snap.dayChgPct, prev: snap.prevClose } },
+              { [spec.id]: { ltp: snap.spot, pct: snap.dayChgPct, prev: snap.prevClose, t: Date.parse(snap.updatedAt) || Date.now() } },
               snap.source
             );
           }
+        } else if (liveFeedEnabled) {
+          setLiveChain(null);
+          setFeedError(d?.reason || d?.error || `Live option chain unavailable for ${spec.id}`);
         }
         if (bResp.ok) {
-          const bd = await bResp.json();
-          if (bd?.ok && Array.isArray(bd.candles) && bd.candles.length >= 20) {
+          const bd = await bResp.json().catch(() => null);
+          if (bd?.ok && !bd?.synthetic && Array.isArray(bd.candles) && bd.candles.length >= 20) {
             setLiveCandles15m(bd.candles);
+          } else if (liveFeedEnabled) {
+            setLiveCandles15m(null);
           }
         }
-      } catch {
-        // graceful fallback to local BS snapshot
+      } catch (err) {
+        if (!cancelled && liveFeedEnabled) {
+          setLiveChain(null);
+          setLiveCandles15m(null);
+          setFeedError(err instanceof Error ? err.message : `Failed to reach live feed for ${spec.id}`);
+        }
       } finally {
         if (!cancelled) setChainLoading(false);
       }
@@ -167,66 +193,149 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
 
   const spotInfo = useMemo(() => {
     if (liveChain && liveChain.symbol === spec.id) {
-      return { ltp: liveChain.spot, pct: liveChain.dayChgPct, prev: liveChain.prevClose };
+      return { ltp: liveChain.spot, pct: liveChain.dayChgPct, prev: liveChain.prevClose, hasQuote: true };
+    }
+    if (!liveFeedEnabled) {
+      return { ltp: spec.defaultSpot, pct: 0, prev: spec.defaultSpot, hasQuote: true };
     }
     const live = liveSpotPrices[spec.id];
-    if (live && live.ltp > 0) return live;
-    const tdQ = window.TD?.data?.quote?.(spec.tdId);
-    if (tdQ && tdQ.c > 0 && spec.marketGroup === 'INDEX') {
-      return { ltp: tdQ.c, pct: tdQ.pct, prev: tdQ.prev };
+    if (live && live.ltp > 0) return { ...live, hasQuote: true };
+    if (spec.marketGroup === 'INDEX' && spec.tdId) {
+      const tdQ = window.TD?.data?.quote?.(spec.tdId);
+      if (tdQ && tdQ.c > 0) {
+        return { ltp: tdQ.c, pct: tdQ.pct, prev: tdQ.prev, hasQuote: true };
+      }
     }
-    return { ltp: spec.defaultSpot, pct: 0, prev: spec.defaultSpot };
-  }, [liveChain, liveSpotPrices, spec]);
+    return { ltp: 0, pct: 0, prev: 0, hasQuote: false };
+  }, [liveChain, liveSpotPrices, spec, liveFeedEnabled]);
 
-  const fallbackChain = useMemo(
-    () => buildOptionChain(spec, spotInfo.ltp, spotInfo.pct, activeExpiry, liveFeedEnabled ? 'Groww Live' : 'Sample Simulation', tickSeed),
-    [spec, spotInfo.ltp, spotInfo.pct, activeExpiry, liveFeedEnabled, tickSeed]
+  const sampleChain = useMemo(
+    () =>
+      !liveFeedEnabled
+        ? buildOptionChain(spec, spec.defaultSpot, 0, activeExpiry, 'SAMPLE Simulation (Synthetic)', tickSeed)
+        : null,
+    [liveFeedEnabled, spec, activeExpiry, tickSeed]
   );
 
-  const chain = liveChain && liveChain.symbol === spec.id ? liveChain : fallbackChain;
+  const emptyLiveChain: OptionChainSnapshot = useMemo(
+    () => ({
+      symbol: spec.id,
+      spec,
+      spot: spotInfo.ltp,
+      prevClose: spotInfo.prev,
+      dayChgPct: spotInfo.pct,
+      expiry: { dateIso: '', label: 'Unavailable', shortLabel: 'Unavailable', dte: 0, isLowDte: false },
+      source: 'Unavailable',
+      synthetic: false,
+      reason: feedError || 'Live feed unavailable',
+      updatedAt: '',
+      atmStrike: 0,
+      rows: [],
+      totalCeOi: 0,
+      totalPeOi: 0,
+      totalCeOiChg: 0,
+      totalPeOiChg: 0,
+      pcr: 0,
+      oiChgPcr: 0,
+      netPeMinusCeOiChg: 0,
+      maxPainStrike: 0,
+      callWallStrike: 0,
+      putWallStrike: 0,
+      maxCeOi: 0,
+      maxPeOi: 0,
+      freshCallWriteStrikes: [],
+      freshPutWriteStrikes: [],
+    }),
+    [spec, spotInfo, feedError]
+  );
+
+  const chain =
+    liveChain && liveChain.symbol === spec.id
+      ? liveChain
+      : !liveFeedEnabled && sampleChain
+      ? sampleChain
+      : emptyLiveChain;
+
+  const isSynthetic = Boolean(chain.synthetic) || !liveFeedEnabled;
+  const isQuoteStale = !isSynthetic && session.isOpen && !isQuoteFresh(chain.updatedAt, QUOTE_MAX_AGE_MS);
+  const tradeDisabledReason = isSynthetic
+    ? 'Disabled in SAMPLE mode (synthetic data).'
+    : !chain.rows.length || chain.spot <= 0
+    ? feedError || 'No live option chain data available.'
+    : isQuoteStale
+    ? 'Disabled: live quote is older than 60s during market hours.'
+    : null;
+
   const expiries = liveExpiries.length
     ? liveExpiries.map((iso) => {
         const dte = Math.max(0.25, Number(((Date.parse(`${iso}T15:30:00+05:30`) - Date.now()) / 86_400_000).toFixed(1)));
         const lbl = new Date(`${iso}T12:00:00+05:30`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' });
         return { dateIso: iso, shortLabel: lbl, label: lbl, dte, isLowDte: dte <= 2 };
       })
-    : fallbackExpiries;
+    : !liveFeedEnabled
+    ? fallbackExpiries
+    : [];
 
-  // Batch-publish live option LTPs into PaperContext so open positions update MTM in a single render
+  // Batch-publish ONLY real live option LTPs into PaperContext so synthetic SAMPLE prices never overwrite live MTM
   useEffect(() => {
+    if (chain.synthetic || !chain.rows.length) return;
     const batch: Record<string, number> = {};
     for (const r of chain.rows) {
-      batch[r.ce.contractSymbol] = r.ce.ltp;
-      batch[r.pe.contractSymbol] = r.pe.ltp;
+      if (r.ce.ltp > 0) batch[r.ce.contractSymbol] = r.ce.ltp;
+      if (r.pe.ltp > 0) batch[r.pe.contractSymbol] = r.pe.ltp;
     }
-    updateLiveOptionPrices(batch);
+    if (Object.keys(batch).length) {
+      updateLiveOptionPrices(batch, Date.parse(chain.updatedAt) || Date.now());
+    }
   }, [chain, updateLiveOptionPrices]);
 
   const candles15m = useMemo(() => {
     if (liveCandles15m && liveCandles15m.length >= 20) return liveCandles15m;
-    const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-    return generateSyntheticCandles(
-      spotInfo.ltp,
-      '15m',
-      64,
-      seed,
-      spec.segment === 'MCX_ENERGY' ? 0.004 : 0.0025,
-      spotInfo.pct
-    );
-  }, [liveCandles15m, spec, spotInfo.ltp, spotInfo.pct]);
+    if (!liveFeedEnabled) {
+      const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+      return generateSyntheticCandles(
+        spec.defaultSpot,
+        '15m',
+        64,
+        seed,
+        spec.segment === 'MCX_ENERGY' ? 0.004 : 0.0025,
+        0
+      );
+    }
+    return [];
+  }, [liveCandles15m, liveFeedEnabled, spec]);
 
   const srReport = useMemo(() => {
-    const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-    const c5 = generateSyntheticCandles(spotInfo.ltp, '5m', 64, seed + 1, 0.0022, spotInfo.pct);
-    const c60 = generateSyntheticCandles(spotInfo.ltp, '60m', 48, seed + 2, 0.004, spotInfo.pct);
-    const c1d = generateSyntheticCandles(spotInfo.ltp, '60m', 40, seed + 3, 0.007, spotInfo.pct);
+    const emptySr = {
+      spot: spotInfo.ltp,
+      supports: [],
+      resistances: [],
+      nearestSupport: null,
+      nearestResistance: null,
+      distToS1Pct: null,
+      distToR1Pct: null,
+      warning: null,
+    };
+    if (spotInfo.ltp <= 0 || !candles15m.length) return emptySr;
+    if (!liveFeedEnabled) {
+      const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+      const c5 = generateSyntheticCandles(spotInfo.ltp, '5m', 64, seed + 1, 0.0022, spotInfo.pct);
+      const c60 = generateSyntheticCandles(spotInfo.ltp, '60m', 48, seed + 2, 0.004, spotInfo.pct);
+      const c1d = generateSyntheticCandles(spotInfo.ltp, '60m', 40, seed + 3, 0.007, spotInfo.pct);
+      return computeVerifiedMultiTfSr(
+        spotInfo.ltp,
+        spec,
+        { '5m': c5, '15m': candles15m, '60m': c60, '1D': c1d },
+        { callWall: chain.callWallStrike, putWall: chain.putWallStrike }
+      );
+    }
     return computeVerifiedMultiTfSr(
       spotInfo.ltp,
       spec,
-      { '5m': c5, '15m': candles15m, '60m': c60, '1D': c1d },
+      { '15m': candles15m },
       { callWall: chain.callWallStrike, putWall: chain.putWallStrike }
     );
-  }, [spotInfo.ltp, spotInfo.pct, spec, candles15m, chain.callWallStrike, chain.putWallStrike]);
+  }, [spotInfo.ltp, spotInfo.pct, spec, candles15m, chain.callWallStrike, chain.putWallStrike, liveFeedEnabled]);
 
   const direction = useMemo(() => scoreMultiFactorDirection(chain, candles15m), [chain, candles15m]);
 
@@ -251,9 +360,12 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
     try {
       if (liveFeedEnabled) {
         const resp = await fetch('/api/live/fno-quotes?force=1', { cache: 'no-store' });
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data?.quotes) updateLiveSpotPrices(data.quotes, data.source || 'Yahoo/Groww Alternate');
+        const data = await resp.json().catch(() => null);
+        if (resp.ok && data?.ok && data?.quotes && Object.keys(data.quotes).length > 0) {
+          updateLiveSpotPrices(data.quotes, data.source || 'Groww/Yahoo Live');
+          setFeedError(null);
+        } else {
+          setFeedError(data?.reason || 'All live feeds failed; no live quotes returned.');
         }
       }
       setTickSeed((s) => s + 1);
@@ -263,6 +375,10 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
   };
 
   const handleScanAnomalies = () => {
+    if (tradeDisabledReason) {
+      window.TD?.util?.toast?.(tradeDisabledReason, 'amber');
+      return;
+    }
     const found = detectOiAnomalies(chain, sensitivity);
     if (found.length) {
       setAnomalies((prev) => [...found, ...prev].slice(0, 60));
@@ -274,6 +390,10 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
   };
 
   const handleTradeLeg = (leg: OptionLeg, side: 'BUY' | 'SELL') => {
+    if (tradeDisabledReason) {
+      window.TD?.util?.toast?.(tradeDisabledReason, 'amber');
+      return;
+    }
     const slPct = account.algo.maxSlPct;
     const tgPct = Math.max(account.algo.targetPct, Number((slPct * 1.6).toFixed(1)));
     setOrderDraft({
@@ -286,8 +406,8 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
       isOption: true,
       optionType: leg.type,
       strike: leg.strike,
-      expiryIso: activeExpiry.dateIso,
-      dte: activeExpiry.dte,
+      expiryIso: chain.expiry.dateIso,
+      dte: chain.expiry.dte,
       price: leg.ltp,
       sl: side === 'BUY' ? Number((leg.ltp * (1 - slPct / 100)).toFixed(2)) : Number((leg.ltp * (1 + slPct / 100)).toFixed(2)),
       target: side === 'BUY' ? Number((leg.ltp * (1 + tgPct / 100)).toFixed(2)) : Number((leg.ltp * (1 - tgPct / 100)).toFixed(2)),
@@ -315,6 +435,16 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
 
   return (
     <div className="max-w-[1540px] mx-auto space-y-3">
+      {isSynthetic && (
+        <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+          SAMPLE — Synthetic simulation data active. Signals, AI advice, and paper orders are disabled.
+        </div>
+      )}
+      {!isSynthetic && feedError && (
+        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-800 dark:text-rose-200">
+          Live feed unavailable: {feedError}. No fabricated prices or OI are shown as live; signals, AI advice, and paper orders are disabled.
+        </div>
+      )}
       {/* Collapsible 14-Symbol Watchlist Bar */}
       <section className="rounded-xl border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] overflow-hidden">
         <div
@@ -412,23 +542,22 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <ChevronDown className={`w-4 h-4 text-amber-500 transition-transform ${metricsOpen ? '' : '-rotate-90 text-slate-400'}`} />
             <span className="font-bold text-slate-900 dark:text-slate-50 text-sm font-mono-num">
-              {spec.id} ₹{formatOptPx(spotInfo.ltp)}
+              {spec.id} {spotInfo.ltp > 0 ? `₹${formatOptPx(spotInfo.ltp)}` : '–'}
             </span>
             <span className={`font-mono-num font-semibold ${spotInfo.pct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-              {spotInfo.pct >= 0 ? '+' : ''}
-              {spotInfo.pct.toFixed(2)}%
+              {spotInfo.ltp > 0 ? `${spotInfo.pct >= 0 ? '+' : ''}${spotInfo.pct.toFixed(2)}%` : '–'}
             </span>
             <span aria-hidden="true" className="text-slate-400">·</span>
-            <span className={`font-mono-num font-bold ${direction.bias === 'BULL' ? 'text-emerald-600 dark:text-emerald-400' : direction.bias === 'BEAR' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
-              {direction.bias} ({direction.score >= 0 ? '+' : ''}{direction.score}/5)
-            </span>
-            <span aria-hidden="true" className="text-slate-400">·</span>
-            <span className="text-slate-600 dark:text-slate-300 font-mono-num">
-              PCR {chain.pcr.toFixed(2)}
+            <span className={`font-mono-num font-bold ${tradeDisabledReason ? 'text-slate-500' : direction.bias === 'BULL' ? 'text-emerald-600 dark:text-emerald-400' : direction.bias === 'BEAR' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
+              {tradeDisabledReason ? 'SIGNALS OFF' : `${direction.bias} (${direction.score >= 0 ? '+' : ''}${direction.score}/5)`}
             </span>
             <span aria-hidden="true" className="text-slate-400">·</span>
             <span className="text-slate-600 dark:text-slate-300 font-mono-num">
-              Max Pain {formatStrike(chain.maxPainStrike)}
+              PCR {chain.rows.length ? chain.pcr.toFixed(2) : '–'}
+            </span>
+            <span aria-hidden="true" className="text-slate-400">·</span>
+            <span className="text-slate-600 dark:text-slate-300 font-mono-num">
+              Max Pain {chain.maxPainStrike > 0 ? formatStrike(chain.maxPainStrike) : '–'}
             </span>
           </div>
 
@@ -498,6 +627,7 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
           {tab === 'chain' && (
             <OptionChainPanel
               chain={chain}
+              tradeDisabledReason={tradeDisabledReason}
               onChartLeg={(leg) => {
                 setActiveOptionLeg(leg);
                 setTab('charts');

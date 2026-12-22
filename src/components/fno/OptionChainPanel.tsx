@@ -10,15 +10,18 @@ import {
 
 interface OptionChainPanelProps {
   chain: OptionChainSnapshot;
+  tradeDisabledReason?: string | null;
   onChartLeg: (leg: OptionLeg) => void;
   onTradeLeg: (leg: OptionLeg, side: 'BUY' | 'SELL') => void;
 }
 
 export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
   chain,
+  tradeDisabledReason = null,
   onChartLeg,
   onTradeLeg,
 }) => {
+  const tradeBlocked = Boolean(tradeDisabledReason) || Boolean(chain.synthetic);
   const [showGreeks, setShowGreeks] = useState(true);
   const [strikesAroundAtm, setStrikesAroundAtm] = useState(8);
 
@@ -134,9 +137,10 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
-                        title={`Buy ${row.ce.contractSymbol}`}
-                        onClick={() => onTradeLeg(row.ce, 'BUY')}
-                        className="p-1 rounded hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                        disabled={tradeBlocked || row.ce.ltp <= 0}
+                        title={tradeDisabledReason || (chain.synthetic ? 'Disabled on SAMPLE data' : `Buy ${row.ce.contractSymbol}`)}
+                        onClick={() => !tradeBlocked && row.ce.ltp > 0 && onTradeLeg(row.ce, 'BUY')}
+                        className="p-1 rounded hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                       >
                         <ShoppingCart className="w-3 h-3" />
                       </button>
@@ -174,14 +178,13 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
                     {formatOptPx(row.ce.bid)} / {formatOptPx(row.ce.ask)}
                   </td>
                   <td
-                    onClick={() => onTradeLeg(row.ce, 'BUY')}
-                    title="Click to trade this Call"
-                    className={`px-2 py-1.5 text-right cursor-pointer hover:underline ${ceItm ? 'bg-amber-500/[0.04]' : ''}`}
+                    onClick={() => !tradeBlocked && row.ce.ltp > 0 && onTradeLeg(row.ce, 'BUY')}
+                    title={tradeDisabledReason || (chain.synthetic ? 'Disabled on SAMPLE data' : 'Click to trade this Call')}
+                    className={`px-2 py-1.5 text-right ${tradeBlocked || row.ce.ltp <= 0 ? 'cursor-not-allowed opacity-75' : 'cursor-pointer hover:underline'} ${ceItm ? 'bg-amber-500/[0.04]' : ''}`}
                   >
-                    <div className="font-semibold text-slate-900 dark:text-slate-50">{formatOptPx(row.ce.ltp)}</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-50">{row.ce.ltp > 0 ? formatOptPx(row.ce.ltp) : '–'}</div>
                     <div className={`text-[10px] ${row.ce.chgPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                      {row.ce.chgPct >= 0 ? '+' : ''}
-                      {row.ce.chgPct.toFixed(1)}%
+                      {row.ce.ltp > 0 ? `${row.ce.chgPct >= 0 ? '+' : ''}${row.ce.chgPct.toFixed(1)}%` : '–'}
                     </div>
                   </td>
 
@@ -199,14 +202,13 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
 
                   {/* PE side */}
                   <td
-                    onClick={() => onTradeLeg(row.pe, 'BUY')}
-                    title="Click to trade this Put"
-                    className={`px-2 py-1.5 text-left cursor-pointer hover:underline ${peItm ? 'bg-blue-500/[0.04]' : ''}`}
+                    onClick={() => !tradeBlocked && row.pe.ltp > 0 && onTradeLeg(row.pe, 'BUY')}
+                    title={tradeDisabledReason || (chain.synthetic ? 'Disabled on SAMPLE data' : 'Click to trade this Put')}
+                    className={`px-2 py-1.5 text-left ${tradeBlocked || row.pe.ltp <= 0 ? 'cursor-not-allowed opacity-75' : 'cursor-pointer hover:underline'} ${peItm ? 'bg-blue-500/[0.04]' : ''}`}
                   >
-                    <div className="font-semibold text-slate-900 dark:text-slate-50">{formatOptPx(row.pe.ltp)}</div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-50">{row.pe.ltp > 0 ? formatOptPx(row.pe.ltp) : '–'}</div>
                     <div className={`text-[10px] ${row.pe.chgPct >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                      {row.pe.chgPct >= 0 ? '+' : ''}
-                      {row.pe.chgPct.toFixed(1)}%
+                      {row.pe.ltp > 0 ? `${row.pe.chgPct >= 0 ? '+' : ''}${row.pe.chgPct.toFixed(1)}%` : '–'}
                     </div>
                   </td>
                   <td className={`px-2 py-1.5 text-left text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap ${peItm ? 'bg-blue-500/[0.04]' : ''}`}>
@@ -244,9 +246,10 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
                       </button>
                       <button
                         type="button"
-                        title={`Buy ${row.pe.contractSymbol}`}
-                        onClick={() => onTradeLeg(row.pe, 'BUY')}
-                        className="p-1 rounded hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer"
+                        disabled={tradeBlocked || row.pe.ltp <= 0}
+                        title={tradeDisabledReason || (chain.synthetic ? 'Disabled on SAMPLE data' : `Buy ${row.pe.contractSymbol}`)}
+                        onClick={() => !tradeBlocked && row.pe.ltp > 0 && onTradeLeg(row.pe, 'BUY')}
+                        className="p-1 rounded hover:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 cursor-pointer disabled:opacity-30 disabled:cursor-not-allowed"
                       >
                         <ShoppingCart className="w-3 h-3" />
                       </button>
