@@ -1524,35 +1524,35 @@
   };
 
   // ------------------------------------------------------------------ strategies
-  // generate(s, p, helper) -> {entry: Int8Array (+1 long, -1 short), exit: Uint8Array, stop: Float64Array (per-bar stop price or NaN), target: Float64Array}
+  // generate(s, p, helper) -> {entry: Int8Array (+1 long, -1 short), exitLong: Uint8Array, exitShort: Uint8Array, stop?: Float64Array|Array, hold?: number}
   const A = (n) => new Float64Array(n), I8 = (n) => new Int8Array(n), U8 = (n) => new Uint8Array(n);
   const crossUp = (a, b, i) => i > 0 && a[i - 1] !== null && b[i - 1] !== null && a[i] !== null && b[i] !== null && a[i - 1] <= b[i - 1] && a[i] > b[i];
   const xOf = (v) => (v === null || v === undefined ? NaN : v);
 
   B.STRATEGIES = [
     { id: 'sma_cross', name: 'SMA crossover', params: [{ k: 'fast', l: 'Fast SMA', d: 50, min: 5, max: 100 }, { k: 'slow', l: 'Slow SMA', d: 200, min: 20, max: 300 }], short: false,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), f = I.sma(Array.from(s.c), p.fast), sl = I.sma(Array.from(s.c), p.slow); for (let i = 1; i < n; i++) { if (crossUp(f, sl, i)) e[i] = 1; if (crossUp(sl, f, i)) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), f = I.sma(Array.from(s.c), p.fast), sl = I.sma(Array.from(s.c), p.slow); for (let i = 1; i < n; i++) { if (crossUp(f, sl, i)) e[i] = 1; if (crossUp(sl, f, i)) xL[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'ema_pullback', name: 'EMA 21 pullback in uptrend', params: [{ k: 'trend', l: 'Trend SMA', d: 200, min: 50, max: 300 }, { k: 'rsiMin', l: 'RSI at least', d: 40, min: 20, max: 60 }], short: false,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), c = Array.from(s.c), sma = I.sma(c, p.trend), ema = I.ema(c, 21), rsi = I.rsi(c, 14), sma50 = I.sma(c, 50); for (let i = 1; i < n; i++) { if (sma[i] !== null && ema[i] !== null && rsi[i] !== null && c[i] > sma[i] && s.l[i] <= ema[i] * 1.01 && c[i] > ema[i] && rsi[i] >= p.rsiMin) e[i] = 1; if (sma50[i] !== null && c[i] < sma50[i]) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), c = Array.from(s.c), sma = I.sma(c, p.trend), ema = I.ema(c, 21), rsi = I.rsi(c, 14), sma50 = I.sma(c, 50); for (let i = 1; i < n; i++) { if (sma[i] !== null && ema[i] !== null && rsi[i] !== null && c[i] > sma[i] && s.l[i] <= ema[i] * 1.01 && c[i] > ema[i] && rsi[i] >= p.rsiMin) e[i] = 1; if (sma50[i] !== null && c[i] < sma50[i]) xL[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'rsi_revert', name: 'RSI 2 mean reversion', params: [{ k: 'buyBelow', l: 'Buy when RSI(2) below', d: 10, min: 2, max: 30 }, { k: 'sellAbove', l: 'Sell when RSI(2) above', d: 70, min: 50, max: 95 }], short: false,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), c = Array.from(s.c), r = I.rsi(c, 2), sma = I.sma(c, 200); for (let i = 1; i < n; i++) { if (r[i] !== null && r[i - 1] !== null && r[i - 1] < p.buyBelow && r[i] >= p.buyBelow && (sma[i] === null || c[i] > sma[i])) e[i] = 1; if (r[i] !== null && r[i - 1] !== null && r[i - 1] < p.sellAbove && r[i] >= p.sellAbove) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), c = Array.from(s.c), r = I.rsi(c, 2), sma = I.sma(c, 200); for (let i = 1; i < n; i++) { if (r[i] !== null && r[i - 1] !== null && r[i - 1] < p.buyBelow && r[i] >= p.buyBelow && (sma[i] === null || c[i] > sma[i])) e[i] = 1; if (r[i] !== null && r[i - 1] !== null && r[i - 1] < p.sellAbove && r[i] >= p.sellAbove) xL[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'macd_cross', name: 'MACD signal cross', params: [{ k: 'filter', l: 'Only above SMA 200', d: 1, min: 0, max: 1, step: 1 }], short: true,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), c = Array.from(s.c), m = I.macd(c), sma = I.sma(c, 200); for (let i = 1; i < n; i++) { const ok = !p.filter || sma[i] === null || c[i] > sma[i]; if (crossUp(m.line, m.signal, i) && ok) e[i] = 1; if (crossUp(m.signal, m.line, i)) { x[i] = 1; if (p.filter === 2) e[i] = -1; } } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), c = Array.from(s.c), m = I.macd(c), sma = I.sma(c, 200); for (let i = 1; i < n; i++) { const ok = !p.filter || sma[i] === null || c[i] > sma[i]; if (crossUp(m.line, m.signal, i)) { xS[i] = 1; if (ok) e[i] = 1; } if (crossUp(m.signal, m.line, i)) { xL[i] = 1; if (p.filter === 2) e[i] = -1; } } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'donchian', name: 'Donchian channel breakout (Turtle style)', params: [{ k: 'entryN', l: 'Entry lookback (bars)', d: 20, min: 5, max: 60 }, { k: 'exitN', l: 'Exit lookback (bars)', d: 10, min: 3, max: 40 }, { k: 'allowShort', l: 'Also short breakdowns (1 = yes)', d: 0, min: 0, max: 1, step: 1 }], short: true,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), hh = I.highest(Array.from(s.h), p.entryN), ll = I.lowest(Array.from(s.l), p.entryN), xl = I.lowest(Array.from(s.l), p.exitN), xh = I.highest(Array.from(s.h), p.exitN); for (let i = 1; i < n; i++) { if (hh[i - 1] !== null && s.c[i] > hh[i - 1]) e[i] = 1; if (p.allowShort && ll[i - 1] !== null && s.c[i] < ll[i - 1]) e[i] = -1; if (xl[i - 1] !== null && s.c[i] < xl[i - 1]) x[i] = 1; if (p.allowShort && xh[i - 1] !== null && s.c[i] > xh[i - 1]) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), hh = I.highest(Array.from(s.h), p.entryN), ll = I.lowest(Array.from(s.l), p.entryN), xl = I.lowest(Array.from(s.l), p.exitN), xh = I.highest(Array.from(s.h), p.exitN); for (let i = 1; i < n; i++) { if (hh[i - 1] !== null && s.c[i] > hh[i - 1]) e[i] = 1; if (p.allowShort && ll[i - 1] !== null && s.c[i] < ll[i - 1]) e[i] = -1; if (xl[i - 1] !== null && s.c[i] < xl[i - 1]) xL[i] = 1; if (p.allowShort && xh[i - 1] !== null && s.c[i] > xh[i - 1]) xS[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'supertrend', name: 'Supertrend flip', params: [{ k: 'period', l: 'ATR period', d: 10, min: 5, max: 20 }, { k: 'mult', l: 'Multiplier', d: 3, min: 1, max: 5, step: 0.5 }], short: true,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), st = I.supertrend(Array.from(s.h), Array.from(s.l), Array.from(s.c), p.period, p.mult); for (let i = 1; i < n; i++) { if (st.dir[i] === 1 && st.dir[i - 1] === -1) e[i] = 1; if (st.dir[i] === -1 && st.dir[i - 1] === 1) { x[i] = 1; e[i] = -1; } } return { entry: e, exit: x, stop: st.line }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), st = I.supertrend(Array.from(s.h), Array.from(s.l), Array.from(s.c), p.period, p.mult); for (let i = 1; i < n; i++) { if (st.dir[i] === 1 && st.dir[i - 1] === -1) { xS[i] = 1; e[i] = 1; } if (st.dir[i] === -1 && st.dir[i - 1] === 1) { xL[i] = 1; e[i] = -1; } } return { entry: e, exitLong: xL, exitShort: xS, stop: st.line }; } },
     { id: 'bb_revert', name: 'Bollinger band mean reversion', params: [{ k: 'n', l: 'Period', d: 20, min: 10, max: 40 }, { k: 'k', l: 'Bands (std dev)', d: 2, min: 1, max: 3, step: 0.25 }], short: false,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), c = Array.from(s.c), b = I.bbands(c, p.n, p.k); for (let i = 1; i < n; i++) { if (b.lo[i - 1] !== null && c[i - 1] < b.lo[i - 1] && c[i] > b.lo[i]) e[i] = 1; if (b.mid[i] !== null && c[i] >= b.mid[i]) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), c = Array.from(s.c), b = I.bbands(c, p.n, p.k); for (let i = 1; i < n; i++) { if (b.lo[i - 1] !== null && c[i - 1] < b.lo[i - 1] && c[i] > b.lo[i]) e[i] = 1; if (b.mid[i] !== null && c[i] >= b.mid[i]) xL[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'vwap_reclaim', name: 'VWAP reclaim with volume', params: [{ k: 'rv', l: 'Min relative volume', d: 1.2, min: 1, max: 3, step: 0.1 }], short: false, intraday: true,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), c = Array.from(s.c), v = Array.from(s.v), vw = I.vwapSession(s.h, s.l, s.c, s.v, s.t), rv = I.relVol(v, 20), ema = I.ema(c, 20); for (let i = 1; i < n; i++) { if (vw[i - 1] !== null && c[i - 1] <= vw[i - 1] && c[i] > vw[i] && rv[i] !== null && rv[i] >= p.rv) e[i] = 1; if (ema[i] !== null && c[i] < ema[i]) x[i] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), c = Array.from(s.c), v = Array.from(s.v), vw = I.vwapSession(s.h, s.l, s.c, s.v, s.t), rv = I.relVol(v, 20), ema = I.ema(c, 20); for (let i = 1; i < n; i++) { if (vw[i - 1] !== null && c[i - 1] <= vw[i - 1] && c[i] > vw[i] && rv[i] !== null && rv[i] >= p.rv) e[i] = 1; if (ema[i] !== null && c[i] < ema[i]) xL[i] = 1; } return { entry: e, exitLong: xL, exitShort: xS }; } },
     { id: 'sr_breakout', name: 'Support/resistance breakout with retest', params: [{ k: 'touches', l: 'Minimum pivot touches', d: 2, min: 1, max: 4 }, { k: 'retest', l: 'Require a successful retest first (1 = yes)', d: 0, min: 0, max: 1, step: 1 }, { k: 'hold', l: 'Exit after (bars) if no reverse signal', d: 20, min: 5, max: 60 }], short: true, slow: true,
-      gen: (s, p) => { const n = s.n, e = I8(n), x = U8(n), ev = P.events(s, { bars: n, lookback: 250 }); const last = {}; for (const z of ev) { if (z.kind === 'breakout' && z.clean && z.touches >= p.touches) { if (p.retest) continue; if (last[z.dir] === undefined || z.i - last[z.dir] > 10) { e[z.i] = z.dir; last[z.dir] = z.i; } } else if (z.kind === 'breakdown' && z.clean && z.touches >= p.touches) { if (p.retest) continue; if (last[-1] === undefined || z.i - last[-1] > 10) { e[z.i] = -1; last[-1] = z.i; } } else if (z.kind === 'retest' && p.retest) { if (last[z.dir] === undefined || z.i - last[z.dir] > 10) { e[z.i] = z.dir; last[z.dir] = z.i; } } else if (z.kind === 'failed-retest') x[z.i] = 1; }
-        for (let i = 0; i < n; i++) if (e[i] !== 0) { const until = Math.min(n, i + p.hold); x[until - 1] = 1; } return { entry: e, exit: x }; } },
+      gen: (s, p) => { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), ev = P.events(s, { bars: n, lookback: 250 }); const last = {}; for (const z of ev) { if (z.kind === 'breakout' && z.clean && z.touches >= p.touches) { if (p.retest) continue; if (last[z.dir] === undefined || z.i - last[z.dir] > 10) { e[z.i] = z.dir; last[z.dir] = z.i; } } else if (z.kind === 'breakdown' && z.clean && z.touches >= p.touches) { if (p.retest) continue; if (last[-1] === undefined || z.i - last[-1] > 10) { e[z.i] = -1; last[-1] = z.i; } } else if (z.kind === 'retest' && p.retest) { if (last[z.dir] === undefined || z.i - last[z.dir] > 10) { e[z.i] = z.dir; last[z.dir] = z.i; } } else if (z.kind === 'failed-retest') { if (z.dir > 0) xL[z.i] = 1; else if (z.dir < 0) xS[z.i] = 1; } }
+        return { entry: e, exitLong: xL, exitShort: xS, hold: p.hold }; } },
     { id: 'pattern_breakout', name: 'Chart-pattern breakout', params: [{ k: 'minConf', l: 'Minimum pattern confidence', d: 50, min: 30, max: 80 }, { k: 'confirm', l: 'Require follow-through candle (1 = yes)', d: 1, min: 0, max: 1, step: 1 }, { k: 'hold', l: 'Exit after (bars)', d: 20, min: 5, max: 60 }], short: true, slow: true,
-      gen: function (s, p) { const n = s.n, e = I8(n), x = U8(n), last = {}, atr = I.atr(Array.from(s.h), Array.from(s.l), Array.from(s.c), 14); for (let i = 60; i < n; i++) { const res = P.scan(s, i + 1); for (const pt of res) { if (pt.status !== 'breakout' || pt.confidence < p.minConf) continue; const d = pt.dir || pt.breakDir || 0; if (!d) continue; if (last[pt.type] !== undefined && i - last[pt.type] <= 15) continue; if (p.confirm) { const a = atr[i] || s.c[i] * 0.01; if (i + 1 < n) { const held = d > 0 ? s.c[i + 1] > pt.breakout : s.c[i + 1] < pt.breakout; if (!held) { last[pt.type] = i; continue; } } else continue; } last[pt.type] = i; e[i] = d; } } for (let i = 0; i < n; i++) if (e[i] !== 0) x[Math.min(n - 1, i + p.hold)] = 1; return { entry: e, exit: x }; } },
+      gen: function (s, p) { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n), last = {}; for (let i = 60; i < n; i++) { const res = P.scan(s, i + 1); for (const pt of res) { if (pt.status !== 'breakout' || pt.confidence < p.minConf) continue; const d = pt.dir || pt.breakDir || 0; if (!d) continue; if (last[pt.type] !== undefined && i - last[pt.type] <= 15) continue; last[pt.type] = i; if (p.confirm) { if (i + 1 < n) { const held = d > 0 ? s.c[i + 1] > pt.breakout : s.c[i + 1] < pt.breakout; if (held) e[i + 1] = d; } } else { e[i] = d; } } } return { entry: e, exitLong: xL, exitShort: xS, hold: p.hold }; } },
     { id: 'signal_engine', name: 'TradeDesk signal engine (BUY / SELL)', params: [{ k: 'minAgree', l: 'Categories that must agree', d: 3, min: 3, max: 5 }, { k: 'horizon', l: 'Exit after (bars)', d: 20, min: 5, max: 60 }], short: true, slow: true,
-      gen: function (s, p) { const n = s.n, e = I8(n), x = U8(n); for (let i = 120; i < n; i += 1) { const r = SG.evaluate('', '1D', i, { minAgree: p.minAgree, series: s }); if (!r) continue; if (r.action === 'BUY') e[i] = 1; else if (r.action === 'SELL') e[i] = -1; } for (let i = 0; i < n; i++) if (e[i] !== 0) x[Math.min(n - 1, i + p.horizon)] = 1; return { entry: e, exit: x }; } },
+      gen: function (s, p) { const n = s.n, e = I8(n), xL = U8(n), xS = U8(n); for (let i = 120; i < n; i += 1) { const r = SG.evaluate('', '1D', i, { minAgree: p.minAgree, series: s }); if (!r) continue; if (r.action === 'BUY') e[i] = 1; else if (r.action === 'SELL') e[i] = -1; } return { entry: e, exitLong: xL, exitShort: xS, hold: p.horizon }; } },
     { id: 'custom', name: 'Custom strategy (rule builder)', params: [], short: true, custom: true, gen: null }
   ];
   B.byId = (id) => B.STRATEGIES.find((x) => x.id === id);
@@ -1609,15 +1609,19 @@
     return ctx;
   };
   B.customGen = function (s, p) {
-    // p: {longRules:[], longLogic, shortRules:[], shortLogic, atrStop, atrTrail, rr, hold}
-    const n = s.n, e = I8(n), x = U8(n), ctx = B.ruleCtx(s, (p.longRules || []).concat(p.shortRules || [], p.exitRules || []));
+    // p: {longRules:[], longLogic, shortRules:[], shortLogic, exitRules:[], exitLogic}
+    const n = s.n, e = I8(n), eL = U8(n), eS = U8(n), xL = U8(n), xS = U8(n), ctx = B.ruleCtx(s, (p.longRules || []).concat(p.shortRules || [], p.exitRules || []));
     const evalRules = (rules, logic, i) => { if (!rules || !rules.length) return false; return logic === 'OR' ? rules.some((r) => B.evalRule(s, i, r, ctx)) : rules.every((r) => B.evalRule(s, i, r, ctx)); };
     for (let i = 21; i < n; i++) {
-      if (p.exitRules && p.exitRules.length && evalRules(p.exitRules, p.exitLogic, i)) x[i] = 1;
-      if (p.shortRules && p.shortRules.length && evalRules(p.shortRules, p.shortLogic, i)) e[i] = -1;
-      else if (evalRules(p.longRules, p.longLogic, i)) e[i] = 1;
+      if (p.exitRules && p.exitRules.length && evalRules(p.exitRules, p.exitLogic, i)) { xL[i] = 1; xS[i] = 1; }
+      const lHit = !!(p.longRules && p.longRules.length && evalRules(p.longRules, p.longLogic, i));
+      const sHit = !!(p.shortRules && p.shortRules.length && evalRules(p.shortRules, p.shortLogic, i));
+      if (lHit) eL[i] = 1;
+      if (sHit) eS[i] = 1;
+      if (sHit) e[i] = -1;
+      else if (lHit) e[i] = 1;
     }
-    return { entry: e, exit: x };
+    return { entry: e, longEntry: eL, shortEntry: eS, exitLong: xL, exitShort: xS };
   };
 
   // ------------------------------------------------------------------ engine
@@ -1627,11 +1631,17 @@
     const n = s.n, from = Math.max(1, opt.from || 0), to = Math.min(n - 1, opt.to === undefined ? n - 1 : opt.to);
     const C = Object.assign({}, B.COSTS, opt.costs || {}), slip = C.slippagePct / 100, product = opt.product || 'delivery';
     const sig = st.custom ? B.customGen(s, params) : st.gen(s, params);
-    const allowShort = opt.allowShort !== undefined ? opt.allowShort : !!st.short;
+    const allowShort = opt.allowShort !== undefined ? opt.allowShort : (product === 'delivery' ? false : !!st.short);
+    const holdBars = opt.hold > 0 ? opt.hold : (sig.hold > 0 ? sig.hold : 0);
     const cap = opt.capital || 1000000;
     let cash = cap, entry = 0, dir = 0, qty = 0, eq = new Float64Array(n), peak = cap, maxDD = 0, charges = 0, entryCh = 0;
     const trades = [], atrArr = I.atr(Array.from(s.h), Array.from(s.l), Array.from(s.c), 14);
     let inMarket = 0, stopPx = NaN, targetPx = NaN, entryI = -1;
+    const sigStopAt = (idx) => {
+      if (!sig.stop || idx < 0 || idx >= sig.stop.length) return NaN;
+      const v = sig.stop[idx];
+      return v !== null && v !== undefined && Number.isFinite(v) ? v : NaN;
+    };
     const closePos = (i, px, reason) => {
       const fill = px * (dir > 0 ? 1 - slip : 1 + slip), ch = B.charges(fill, qty, 'S', product, C).total;
       const gross = (dir > 0 ? fill - entry : entry - fill) * qty;
@@ -1642,8 +1652,57 @@
     };
     for (let i = 0; i < n; i++) {
       if (i >= from && i <= to) {
-        if (dir !== 0 && sig.exit[i - 1]) closePos(i, s.o[i], 'signal');
+        const d = sig.entry[i - 1];
+        const wantLong = sig.longEntry ? !!sig.longEntry[i - 1] : d === 1;
+        const wantShort = sig.shortEntry ? !!sig.shortEntry[i - 1] : d === -1;
+        const exitLong = sig.exitLong ? sig.exitLong[i - 1] : (sig.exit ? sig.exit[i - 1] : 0);
+        const exitShort = sig.exitShort ? sig.exitShort[i - 1] : (sig.exit ? sig.exit[i - 1] : 0);
+        let inBar = dir !== 0;
+
+        // Open-of-bar exits: strategy exit signal, opposite entry, or time exit from actual entry bar
+        if (dir > 0 && exitLong) closePos(i, s.o[i], 'signal');
+        else if (dir < 0 && exitShort) closePos(i, s.o[i], 'signal');
+        else if (dir > 0 && wantShort && (!wantLong || allowShort)) closePos(i, s.o[i], allowShort ? 'reverse' : 'signal');
+        else if (dir < 0 && wantLong && (!wantShort || !allowShort)) closePos(i, s.o[i], 'reverse');
+        if (dir !== 0 && holdBars && i - entryI >= holdBars) closePos(i, s.o[i], 'time');
+
+        // Update trailing stop from prior bar's sig.stop before intraday checks
         if (dir !== 0 && i > entryI) {
+          const sStop = sigStopAt(i - 1);
+          if (!isNaN(sStop)) {
+            stopPx = isNaN(stopPx) ? sStop : (dir > 0 ? Math.max(stopPx, sStop) : Math.min(stopPx, sStop));
+          }
+        }
+
+        // Entry at open i when flat; with shorting off, short signals never block longs
+        if (dir === 0) {
+          let openDir = 0;
+          if (wantShort && allowShort && !wantLong) openDir = -1;
+          else if (wantShort && allowShort && wantLong) openDir = d === -1 ? -1 : 1;
+          else if (wantLong) openDir = 1;
+          if (openDir !== 0) {
+            const fill = s.o[i] * (openDir > 0 ? 1 + slip : 1 - slip);
+            let q = Math.floor(cash / fill);
+            if (opt.qty) q = Math.min(opt.qty, Math.floor(cash / fill));
+            if (q > 0) {
+              const ch = B.charges(fill, q, 'B', product, C).total;
+              dir = openDir; entry = fill; qty = q; entryI = i; entryCh = ch; charges += ch;
+              if (openDir > 0) cash -= fill * q + ch; else cash -= ch;
+              const a = (i > 0 && atrArr[i - 1]) ? atrArr[i - 1] : fill * 0.01;
+              let initStop = opt.stopPct ? fill * (1 - openDir * opt.stopPct / 100) : opt.atrStop ? fill - openDir * opt.atrStop * a : NaN;
+              const sStop = sigStopAt(i - 1);
+              if (!isNaN(sStop)) {
+                initStop = isNaN(initStop) ? sStop : (openDir > 0 ? Math.max(initStop, sStop) : Math.min(initStop, sStop));
+              }
+              stopPx = initStop;
+              targetPx = opt.targetPct ? fill * (1 + openDir * opt.targetPct / 100) : (opt.rr && !isNaN(stopPx)) ? fill + openDir * opt.rr * Math.abs(fill - stopPx) : NaN;
+              inBar = true;
+            }
+          }
+        }
+
+        // Check stop and target including on the entry bar; assume stop hits first if both are touched
+        if (dir !== 0) {
           if (dir > 0) {
             if (!isNaN(stopPx) && s.l[i] <= stopPx) closePos(i, Math.min(s.o[i], stopPx), 'stop');
             else if (!isNaN(targetPx) && s.h[i] >= targetPx) closePos(i, Math.max(s.o[i], targetPx), 'target');
@@ -1652,28 +1711,14 @@
             else if (!isNaN(targetPx) && s.l[i] <= targetPx) closePos(i, Math.min(s.o[i], targetPx), 'target');
           }
         }
-        if (dir !== 0 && opt.hold && i - entryI >= opt.hold) closePos(i, s.o[i], 'time');
+
+        // ATR trailing stop updated at close of bar i for bar i + 1
         if (dir !== 0 && opt.atrTrail && atrArr[i]) {
           const t = dir > 0 ? s.c[i] - opt.atrTrail * atrArr[i] : s.c[i] + opt.atrTrail * atrArr[i];
           stopPx = dir > 0 ? Math.max(isNaN(stopPx) ? -Infinity : stopPx, t) : Math.min(isNaN(stopPx) ? Infinity : stopPx, t);
         }
-        if (dir === 0) {
-          const d = sig.entry[i - 1];
-          if (d === 1 || (d === -1 && allowShort)) {
-            const fill = s.o[i] * (d > 0 ? 1 + slip : 1 - slip);
-            let q = Math.floor(cash / fill);
-            if (opt.qty) q = Math.min(opt.qty, Math.floor(cash / fill));
-            if (q > 0) {
-              const ch = B.charges(fill, q, 'B', product, C).total;
-              dir = d; entry = fill; qty = q; entryI = i; entryCh = ch; charges += ch;
-              if (d > 0) cash -= fill * q + ch; else cash -= ch;
-              const a = atrArr[i] || fill * 0.01;
-              stopPx = opt.stopPct ? fill * (1 - d * opt.stopPct / 100) : opt.atrStop ? fill - d * opt.atrStop * a : NaN;
-              targetPx = opt.targetPct ? fill * (1 + d * opt.targetPct / 100) : (opt.rr && !isNaN(stopPx)) ? fill + d * opt.rr * Math.abs(fill - stopPx) : NaN;
-            }
-          }
-        }
-        if (dir !== 0) inMarket++;
+
+        if (dir !== 0 || inBar) inMarket++;
       }
       eq[i] = cash + (dir > 0 ? s.c[i] * qty : dir < 0 ? (entry - s.c[i]) * qty : 0);
       if (i >= from) { peak = Math.max(peak, eq[i]); maxDD = Math.max(maxDD, peak > 0 ? (peak - eq[i]) / peak : 0); }
@@ -1696,7 +1741,7 @@
     const rets = []; for (let i = from + 1; i <= to; i++) rets.push(eq[i - 1] ? eq[i] / eq[i - 1] - 1 : 0);
     const mean = rets.length ? rets.reduce((a, b) => a + b, 0) / rets.length : 0;
     const sd = rets.length ? Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, rets.length - 1)) : 0;
-    const down = rets.filter((r) => r < 0), dsd = down.length ? Math.sqrt(down.reduce((a, b) => a + b * b, 0) / down.length) : 0;
+    const dsd = rets.length ? Math.sqrt(rets.reduce((a, b) => a + (b < 0 ? b * b : 0), 0) / rets.length) : 0;
     const bh = s.c[to] / s.c[from] - 1;
     return { trades, equity: Array.from(eq.subarray(from, to + 1)), from, to, capital: cap, endEq, totalReturn: ret * 100, cagr: cagr * 100, maxDD: maxDD * 100,
       sharpe: sd > 0 ? mean / sd * Math.sqrt(252) : 0, sortino: dsd > 0 ? mean / dsd * Math.sqrt(252) : 0, volatility: sd * Math.sqrt(252) * 100,
@@ -1708,7 +1753,8 @@
   // ------------------------------------------------------------------ optimisation / walk-forward
   B.grid = function (s, st, base, pa, va, pb, vb, opt) {
     const rows = [];
-    for (const a of va) for (const b of vb) {
+    const vbList = pb && vb ? vb : [null];
+    for (const a of va) for (const b of vbList) {
       const p = Object.assign({}, base); p[pa] = a; if (pb) p[pb] = b;
       const r = B.run(s, st, p, opt);
       rows.push({ a, b: pb ? b : null, params: p, ret: r.totalReturn, cagr: r.cagr, sharpe: r.sharpe, dd: r.maxDD, trades: r.nTrades, win: r.winRate, pf: isFinite(r.profitFactor) ? r.profitFactor : 99 });
@@ -1719,21 +1765,25 @@
     opt = opt || {};
     const folds = opt.folds || 4, oosFrac = opt.oosFrac || 0.15, n = s.n, from0 = opt.from || 0, oosLen = Math.floor((n - from0) * oosFrac);
     const objective = opt.objective || 'sharpe', out = [], cap = opt.capital || 1000000;
+    const minTrades = opt.minTrades !== undefined ? opt.minTrades : 5;
     let stitched = [], mult = 1, isCagr = 0;
     for (let f = 0; f < folds; f++) {
       const oosTo = n - 1 - (folds - 1 - f) * oosLen, oosFrom = oosTo - oosLen + 1, isTo = oosFrom - 1, isFrom = from0;
       if (isTo - isFrom < 100) continue;
       const rows = B.grid(s, st, base, pa, va, pb, vb, { ...opt, from: isFrom, to: isTo });
-      rows.sort((x, y) => (y[objective] || -9) - (x[objective] || -9));
-      const best = rows[0];
+      const valid = rows.filter((x) => x.trades >= minTrades && Number.isFinite(x[objective]));
+      if (!valid.length) continue;
+      valid.sort((x, y) => (objective === 'dd' ? x.dd - y.dd : y[objective] - x[objective]));
+      const best = valid[0];
       const r = B.run(s, st, best.params, { ...opt, from: oosFrom, to: oosTo });
       out.push({ fold: f + 1, isFrom, isTo, oosFrom, oosTo, best: best.params, isCagr: best.cagr, oosRet: r.totalReturn, oosCagr: r.cagr, oosDD: r.maxDD, oosTrades: r.nTrades, oosWin: r.winRate });
       isCagr += best.cagr;
       stitched = stitched.concat(r.equity.map((v) => v * mult));   // each fold starts from the capital, so compound them into one curve
       mult *= r.equity[r.equity.length - 1] / cap;
     }
-    const avgIs = out.length ? isCagr / out.length : 0, oosTotal = out.reduce((a, f) => a + (1 + f.oosRet / 100), 1) - 1;
-    return { folds: out, avgIsCagr: avgIs, oosTotal: oosTotal * 100, oosCagr: B.annFrom(oosTotal * 100, s.t[out.length ? out[0].oosFrom : 0], s.t[n - 1]), efficiency: avgIs > 0 ? (B.annFrom(oosTotal * 100, s.t[out.length ? out[0].oosFrom : 0], s.t[n - 1]) / avgIs) * 100 : 0, stitched };
+    const avgIs = out.length ? isCagr / out.length : 0, oosTotal = out.reduce((a, f) => a * (1 + f.oosRet / 100), 1) - 1;
+    const oosCagr = out.length ? B.annFrom(oosTotal * 100, s.t[out[0].oosFrom], s.t[out[out.length - 1].oosTo]) : 0;
+    return { folds: out, avgIsCagr: avgIs, oosTotal: oosTotal * 100, oosCagr, efficiency: avgIs > 0 ? (oosCagr / avgIs) * 100 : 0, stitched };
   };
   B.annFrom = function (totalPct, t0, t1) { const y = Math.max(1 / 365, (t1 - t0) / (365 * 86400000)); return (Math.pow(1 + totalPct / 100, 1 / y) - 1) * 100; };
 
@@ -4663,7 +4713,7 @@
   // ======================================================================= BACKTEST
   PAGES.backtest = {
     render(view, arg) {
-      const BT = { id: arg && (D.S.s[arg] || D.user[arg]) ? arg : 'NIFTY50', tf: '1D', strat: 'sma_cross', params: {}, custom: { longRules: [{ type: 'cross_above_sma', n: 50 }], longLogic: 'AND', shortRules: [], shortLogic: 'AND', exitRules: [], exitLogic: 'OR' }, capital: 1000000, product: 'delivery', allowShort: true, stopPct: 0, rr: 0, atrStop: 0, atrTrail: 0, hold: 0, years: 5, costs: {} };
+      const BT = { id: arg && (D.S.s[arg] || D.user[arg]) ? arg : 'NIFTY50', tf: '1D', strat: 'sma_cross', params: {}, custom: { longRules: [{ type: 'cross_above_sma', n: 50 }], longLogic: 'AND', shortRules: [], shortLogic: 'AND', exitRules: [], exitLogic: 'OR' }, capital: 1000000, product: 'delivery', allowShort: false, stopPct: 0, rr: 0, atrStop: 0, atrTrail: 0, hold: 0, years: 5, costs: {} };
       view.appendChild(UI.pageHead('Backtesting', 'Test strategies and chart patterns on historical data with realistic Indian market costs, optimise parameters, and check them out-of-sample and with walk-forward analysis. Signals form on the close of a bar and fill at the next open; nothing looks ahead.'));
       view.appendChild(UI.subnav([['bt-run', 'Strategy test'], ['bt-opt', 'Optimisation & walk-forward'], ['bt-custom', 'Custom rule builder']]));
       const sym = UI.attachAutocomplete(U.h('input', { value: BT.id, placeholder: 'Symbol or name…', style: { width: '175px' }, 'aria-label': 'Symbol' }), { onSelect: (v) => { BT.id = v; } });
@@ -4671,9 +4721,14 @@
       const tfSel = UI.select([['1D', 'Daily'], ['1W', 'Weekly'], ['60m', '1 hour (F&O / NIFTY 50 only)'], ['15m', '15 min (F&O / NIFTY 50 only)']], '1D', (v) => { BT.tf = v; });
       const stratSel = UI.select(B.STRATEGIES.map((s) => [s.id, s.name]), BT.strat, (v) => { BT.strat = v; BT.params = {}; renderParams(); });
       const capInp = U.h('input', { type: 'number', value: BT.capital, step: 100000, min: 10000, oninput: () => { BT.capital = +capInp.value || 1000000; } });
-      const prodSel = UI.select([['delivery', 'Delivery (no brokerage, STT 0.1% both sides)'], ['intraday', 'Intraday equity'], ['futures', 'Futures'], ['options', 'Options']], 'delivery', (v) => { BT.product = v; });
+      const shortCb = U.h('input', { type: 'checkbox', checked: false, disabled: true, onchange: () => { BT.allowShort = shortCb.checked; } });
+      const syncShort = () => {
+        const isDelivery = BT.product === 'delivery';
+        shortCb.disabled = isDelivery;
+        if (isDelivery) { shortCb.checked = false; BT.allowShort = false; }
+      };
+      const prodSel = UI.select([['delivery', 'Delivery (no brokerage, STT 0.1% both sides)'], ['intraday', 'Intraday equity'], ['futures', 'Futures'], ['options', 'Options']], 'delivery', (v) => { BT.product = v; syncShort(); });
       const yearsSel = UI.select([['2', 'Last 2 years'], ['5', 'Last 5 years'], ['10', 'Last 10 years'], ['0', 'All available history']], '5', (v) => { BT.years = +v; });
-      const shortCb = U.h('input', { type: 'checkbox', checked: true, onchange: () => { BT.allowShort = shortCb.checked; } });
       const stopInp = U.h('input', { type: 'number', value: 0, step: 0.5, min: 0, oninput: () => { BT.stopPct = +stopInp.value || 0; } });
       const rrInp = U.h('input', { type: 'number', value: 0, step: 0.25, min: 0, oninput: () => { BT.rr = +rrInp.value || 0; } });
       const atrInp = U.h('input', { type: 'number', value: 0, step: 0.25, min: 0, oninput: () => { BT.atrStop = +atrInp.value || 0; } });
@@ -4696,7 +4751,7 @@
       let last = null;
       const seriesFor = () => { const s = D.series(BT.id, BT.tf); if (!s) throw new Error('No price data for ' + BT.id + ' on this timeframe'); return s; };
       const fromIdx = (s) => { if (!BT.years) return 1; const cut = s.t[s.n - 1] - BT.years * 365.25 * 86400000; let i = 0; while (i < s.n - 1 && s.t[i] < cut) i++; return Math.max(1, i); };
-      const optFor = (s, st) => ({ from: fromIdx(s), to: s.n - 1, capital: BT.capital, product: BT.product, allowShort: st.custom ? true : st.short ? BT.allowShort : false, stopPct: BT.stopPct, rr: BT.rr, atrStop: BT.atrStop, atrTrail: BT.atrTrail, hold: BT.hold, costs: Object.assign({}, BT.costs) });
+      const optFor = (s, st) => ({ from: fromIdx(s), to: s.n - 1, capital: BT.capital, product: BT.product, allowShort: BT.product === 'delivery' ? false : (st.custom ? BT.allowShort : st.short ? BT.allowShort : false), stopPct: BT.stopPct, rr: BT.rr, atrStop: BT.atrStop, atrTrail: BT.atrTrail, hold: BT.hold, costs: Object.assign({}, BT.costs) });
       const paramsFor = (st) => (st.custom ? JSON.parse(JSON.stringify(BT.custom)) : Object.assign({}, BT.params));
       const drawResult = (r, s, box, title) => {
         const eq = r.equity, c = Array.from(s.c).slice(r.from, r.to + 1), bh = c.map((x) => r.capital * x / c[0]);
@@ -4795,7 +4850,7 @@
           const s = seriesFor(), st = B.byId(BT.strat);
           if (!st.params.length) throw new Error('This strategy has no parameters to walk-forward.');
           const pa = paSel.value, pb = pbSel.value || null, pdef = st.params.find((p) => p.k === pa), qdef = pb ? st.params.find((p) => p.k === pb) : null, n = +stepsSel.value;
-          const wf = B.walkForward(s, st, paramsFor(st), pa, values(pdef, n), pb, qdef ? values(qdef, n) : null, Object.assign(optFor(s, st), { from: fromIdx(s), folds: +foldsSel.value, oosFrac: +oosFracSel.value, objective: objSel.value === 'dd' ? 'sharpe' : objSel.value }));
+          const wf = B.walkForward(s, st, paramsFor(st), pa, values(pdef, n), pb, qdef ? values(qdef, n) : null, Object.assign(optFor(s, st), { from: fromIdx(s), folds: +foldsSel.value, oosFrac: +oosFracSel.value, objective: objSel.value }));
           const cv = U.h('canvas', { class: 'mini' });
           U.clear(optBox).append(
             UI.stats([{ k: 'Average in-sample CAGR', v: pct(wf.avgIsCagr) }, { k: 'Walk-forward (out-of-sample) return', v: pct(wf.oosTotal), cls: U.cls(wf.oosTotal) }, { k: 'Walk-forward CAGR', v: pct(wf.oosCagr), cls: U.cls(wf.oosCagr) }, { k: 'Efficiency (OOS ÷ in-sample)', v: wf.efficiency.toFixed(0) + '%', s: 'over 70% is healthy; under 30% suggests over-fitting' }, { k: 'Folds', v: wf.folds.length }]),
