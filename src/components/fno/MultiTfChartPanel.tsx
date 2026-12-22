@@ -39,6 +39,9 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
   liveFeedEnabled,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasSizeRef = useRef<{ w: number; h: number; dpr: number }>({ w: 0, h: 0, dpr: 1 });
+  const loadedKeyRef = useRef<string>('');
   const [tf, setTf] = useState<TimeframeKey>('5m');
   const [heikinAshi, setHeikinAshi] = useState(false);
   const [showEma, setShowEma] = useState(true);
@@ -50,13 +53,32 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
   const [candleSource, setCandleSource] = useState('Sample Intraday');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [winSize, setWinSize] = useState({ w: typeof window !== 'undefined' ? window.innerWidth : 1200, h: typeof window !== 'undefined' ? window.innerHeight : 800 });
+  const [wrapSize, setWrapSize] = useState<{ w: number; h: number }>({ w: 760, h: 430 });
 
   useEffect(() => {
-    const onResize = () => setWinSize({ w: window.innerWidth, h: window.innerHeight });
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
+    const el = wrapRef.current;
+    if (!el) return;
+    const sync = () => {
+      const r = el.getBoundingClientRect();
+      // Ignore hidden (0x0) or transient narrow measurements so chart never shrinks unexpectedly
+      if (r.width < 120 || (isFullscreen && r.height < 120)) return;
+      setWrapSize((prev) =>
+        Math.abs(prev.w - r.width) > 1 || Math.abs(prev.h - r.height) > 1
+          ? { w: Math.round(r.width), h: Math.round(r.height) }
+          : prev
+      );
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    window.addEventListener('resize', sync);
+    const t = window.setTimeout(sync, 120);
+    return () => {
+      window.clearTimeout(t);
+      window.removeEventListener('resize', sync);
+      ro.disconnect();
+    };
+  }, [isFullscreen]);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -72,74 +94,92 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
     };
   }, [isFullscreen]);
 
+  const activeLegKey = activeOptionLeg
+    ? `${activeOptionLeg.contractSymbol}|${activeOptionLeg.strike}|${activeOptionLeg.type}|${activeOptionLeg.token || ''}|${activeOptionLeg.exchange || ''}`
+    : '';
+  const liveFetchKey = `${spec.id}|${tf}|${activeLegKey}|${liveFeedEnabled ? 'live' : 'sample'}`;
+
+  // Live candle fetch — decoupled from rapid spot/dayChgPct ticks so transient errors never wipe loaded candles
   useEffect(() => {
+    if (!liveFeedEnabled) return;
     let cancelled = false;
-    const load = async () => {
-      const mode = liveFeedEnabled ? 'groww' : 'sample';
-      if (liveFeedEnabled) {
-        try {
-          const qs = new URLSearchParams({ symbol: spec.id, interval: tf, mode });
-          if (activeOptionLeg) {
-            qs.set('contract', activeOptionLeg.contractSymbol);
-            qs.set('strike', String(activeOptionLeg.strike));
-            qs.set('type', activeOptionLeg.type);
-            if (activeOptionLeg.token) qs.set('token', activeOptionLeg.token);
-            if (activeOptionLeg.exchange) qs.set('exchange', activeOptionLeg.exchange);
-          }
-          const resp = await fetch(`/api/candles?${qs.toString()}`, { cache: 'no-store' });
-          const data = await resp.json().catch(() => null);
-          if (!cancelled) {
-            if (resp.ok && data?.ok && !data?.synthetic && Array.isArray(data.candles) && data.candles.length >= 5) {
-              setRawCandles(data.candles);
-              setCandleSource(data.sourceLabel || 'Groww Live');
-            } else {
-              setRawCandles([]);
-              setCandleSource(`Unavailable (${data?.reason || data?.error || 'Live candles failed'})`);
-            }
-          }
-        } catch {
-          if (!cancelled) {
-            setRawCandles([]);
-            setCandleSource('Unavailable (Live candle fetch failed)');
-          }
-        }
-        return;
-      }
-      if (!cancelled) {
+    const isNewKey = loadedKeyRef.current !== liveFetchKey;
+    if (isNewKey) {
+      loadedKeyRef.current = liveFetchKey;
+      setRawCandles([]);
+      setCandleSource('Loading live candles…');
+    }
+
+    const loadLive = async () => {
+      try {
+        const qs = new URLSearchParams({ symbol: spec.id, interval: tf, mode: 'groww' });
         if (activeOptionLeg) {
-          const seed = activeOptionLeg.strike + (activeOptionLeg.type === 'CE' ? 11 : 37);
-          setRawCandles(
-            generateSyntheticCandles(
-              activeOptionLeg.ltp,
-              tf,
-              96,
-              seed,
-              0.022,
-              activeOptionLeg.chgPct
-            )
-          );
-          setCandleSource('SAMPLE Contract Series (Synthetic)');
-        } else {
-          const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-          setRawCandles(
-            generateSyntheticCandles(
-              spot,
-              tf,
-              96,
-              seed,
-              spec.segment === 'MCX_ENERGY' ? 0.0045 : 0.0028,
-              dayChgPct
-            )
-          );
-          setCandleSource('SAMPLE Intraday (Synthetic)');
+          qs.set('contract', activeOptionLeg.contractSymbol);
+          qs.set('strike', String(activeOptionLeg.strike));
+          qs.set('type', activeOptionLeg.type);
+          if (activeOptionLeg.token) qs.set('token', activeOptionLeg.token);
+          if (activeOptionLeg.exchange) qs.set('exchange', activeOptionLeg.exchange);
+        }
+        const resp = await fetch(`/api/candles?${qs.toString()}`, { cache: 'no-store' });
+        const data = await resp.json().catch(() => null);
+        if (cancelled) return;
+        if (resp.ok && data?.ok && !data?.synthetic && Array.isArray(data.candles) && data.candles.length >= 5) {
+          setRawCandles(data.candles);
+          setCandleSource(`${data.sourceLabel || 'Groww Live'} (${data.candles.length} bars)`);
+        } else if (isNewKey) {
+          setRawCandles([]);
+          setCandleSource(`Unavailable (${data?.reason || data?.error || 'Live candles failed'})`);
+        }
+      } catch {
+        if (!cancelled && isNewKey) {
+          setRawCandles([]);
+          setCandleSource('Unavailable (Live candle fetch failed)');
         }
       }
     };
-    load();
+    void loadLive();
+    const timer = window.setInterval(() => {
+      void loadLive();
+    }, 30_000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [spec.id, spec.segment, tf, spot, dayChgPct, activeOptionLeg, liveFeedEnabled]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveFetchKey]);
+
+  // Sample simulation mode only
+  useEffect(() => {
+    if (liveFeedEnabled) return;
+    loadedKeyRef.current = liveFetchKey;
+    if (activeOptionLeg) {
+      const seed = activeOptionLeg.strike + (activeOptionLeg.type === 'CE' ? 11 : 37);
+      setRawCandles(
+        generateSyntheticCandles(
+          activeOptionLeg.ltp,
+          tf,
+          96,
+          seed,
+          0.022,
+          activeOptionLeg.chgPct
+        )
+      );
+      setCandleSource('SAMPLE Contract Series (Synthetic)');
+    } else {
+      const seed = spec.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+      setRawCandles(
+        generateSyntheticCandles(
+          spot,
+          tf,
+          96,
+          seed,
+          spec.segment === 'MCX_ENERGY' ? 0.0045 : 0.0028,
+          dayChgPct
+        )
+      );
+      setCandleSource('SAMPLE Intraday (Synthetic)');
+    }
+  }, [liveFeedEnabled, liveFetchKey, spec.id, spec.segment, tf, spot, dayChgPct, activeOptionLeg]);
 
   const bars = useMemo(() => (heikinAshi ? toHeikinAshi(rawCandles) : rawCandles), [rawCandles, heikinAshi]);
 
@@ -157,7 +197,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !bars.length) return;
+    if (!canvas) return;
 
     const isDark = document.documentElement.classList.contains('dark');
     const bg = isDark ? '#0a0f1a' : '#ffffff';
@@ -167,24 +207,36 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
     const dn = '#ef4444';
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const width = canvas.parentElement?.clientWidth || 760;
-    const height = isFullscreen
-      ? Math.max(360, winSize.h - 128)
-      : showRsi && showMacd
-        ? 490
-        : showRsi || showMacd
-          ? 430
-          : 350;
-    canvas.width = Math.round(width * dpr);
-    canvas.height = Math.round(height * dpr);
-    canvas.style.width = `${width}px`;
-    canvas.style.height = `${height}px`;
+    const width = Math.max(240, wrapSize.w || 760);
+    const defaultH = showRsi && showMacd ? 490 : showRsi || showMacd ? 430 : 350;
+    const height = isFullscreen ? Math.max(360, wrapSize.h || defaultH) : defaultH;
+
+    // Only reallocate backing buffer when dimensions or DPR actually change (never on mouse hover)
+    if (
+      canvasSizeRef.current.w !== width ||
+      canvasSizeRef.current.h !== height ||
+      canvasSizeRef.current.dpr !== dpr
+    ) {
+      canvas.width = Math.round(width * dpr);
+      canvas.height = Math.round(height * dpr);
+      canvas.style.width = '100%';
+      canvas.style.height = `${height}px`;
+      canvasSizeRef.current = { w: width, h: height, dpr };
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
+
+    if (!bars.length) {
+      ctx.fillStyle = txt;
+      ctx.font = '12px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(candleSource || 'No candles available', width / 2, height / 2);
+      return;
+    }
 
     const padL = 10;
     const padR = 72;
@@ -267,8 +319,12 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
       drawLine(indicators.bb.mid, 'rgba(96,165,250,0.35)');
     }
 
-    // Candles
-    const bodyW = Math.max(2, xStep * 0.64);
+    // Candles (clipped to main plot pane so bars never spill into price axis or oscillators)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, mainH);
+    ctx.clip();
+    const bodyW = Math.max(1.2, Math.min(12, xStep * 0.68));
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
       const cx = xOf(i);
@@ -284,6 +340,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
       const bot = yOf(Math.min(b.o, b.c));
       ctx.fillRect(cx - bodyW / 2, top, bodyW, Math.max(1.5, bot - top));
     }
+    ctx.restore();
 
     // Overlays
     const plotSeries = (arr: Array<number | null>, color: string, lw = 1.4) => {
@@ -378,7 +435,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
       ctx.stroke();
       ctx.restore();
     }
-  }, [bars, indicators, showEma, showVwap, showBb, showRsi, showMacd, hoverIdx, srReport, activeOptionLeg, isFullscreen, winSize]);
+  }, [bars, indicators, showEma, showVwap, showBb, showRsi, showMacd, hoverIdx, srReport, activeOptionLeg, isFullscreen, wrapSize, candleSource]);
 
   const activeBar = hoverIdx !== null && bars[hoverIdx] ? bars[hoverIdx] : bars[bars.length - 1];
 
@@ -495,7 +552,7 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
               <span className="text-slate-500">{new Date(activeBar.t).toLocaleTimeString('en-IN', { timeZone: 'Asia/Kolkata', hour: '2-digit', minute: '2-digit', hour12: false })} IST</span>
             </div>
           )}
-          <div className="w-full relative">
+          <div ref={wrapRef} className={`w-full relative ${isFullscreen ? 'flex-1 min-h-[320px]' : ''}`}>
             <canvas
               ref={canvasRef}
               onMouseMove={(e) => {

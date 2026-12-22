@@ -1,5 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  type AlgoCycleLog,
+  type AlgoExitTrigger,
   type ChecklistItem,
   type FnoSymbolSpec,
   type GuardrailMemory,
@@ -8,10 +10,12 @@ import {
   QUOTE_MAX_AGE_MS,
   estimateIndianCharges,
   getFnoSpec,
+  getIstParts,
   getMarketSession,
   isQuoteFresh,
 } from '../lib/fnoCore';
 import {
+  type SoundPreset,
   type SoundSettings,
   loadSoundSettings,
   saveSoundSettings,
@@ -52,6 +56,16 @@ export interface UnifiedPaperPosition {
   directionNote?: string;
   entryLogic?: string;
   checklist?: ChecklistItem[];
+  // Entry snapshot metadata per spec
+  entryDelta?: number | null;
+  entryIv?: number | null;
+  entryBid?: number | null;
+  entryAsk?: number | null;
+  entryTrend?: string | null;
+  entryNearestSupport?: number | null;
+  entryNearestSupportDistPct?: number | null;
+  entryNearestResistance?: number | null;
+  entryNearestResistanceDistPct?: number | null;
 }
 
 export interface PendingPaperOrder {
@@ -76,6 +90,7 @@ export interface PendingPaperOrder {
 
 export interface UnifiedPaperTrade {
   id: string;
+  positionId?: string;
   symbol: string;
   contractSymbol?: string;
   side: PaperOrderSide;
@@ -88,6 +103,8 @@ export interface UnifiedPaperTrade {
   exitPrice: number;
   entrySpot?: number;
   exitSpot?: number;
+  sl?: number | null;
+  target?: number | null;
   grossPnl: number;
   charges: number;
   pnl: number; // net P&L after charges
@@ -96,6 +113,7 @@ export interface UnifiedPaperTrade {
   closedAt: string;
   strategy: string;
   reason: string;
+  exitTrigger?: AlgoExitTrigger | string;
   segment: 'EQUITY' | MarketSegment;
   dteAtEntry?: number;
   directionNote?: string;
@@ -103,6 +121,17 @@ export interface UnifiedPaperTrade {
   exitLogic?: string;
   guardrailNote?: string;
   checklist?: ChecklistItem[];
+  // Spec entry/exit analytics
+  entryDelta?: number | null;
+  entryIv?: number | null;
+  entryBid?: number | null;
+  entryAsk?: number | null;
+  entryTrend?: string | null;
+  entryNearestSupport?: number | null;
+  entryNearestSupportDistPct?: number | null;
+  entryNearestResistance?: number | null;
+  entryNearestResistanceDistPct?: number | null;
+  exitIv?: number | null;
 }
 
 export interface PaperLogEntry {
@@ -149,20 +178,25 @@ export interface PaperOrderDraft {
 }
 
 export interface AlgoFnoConfig {
+  algoSchemaVersion: 2;
   mode: 'fno_ai' | 'equity';
-  watchlist: string[]; // subset of 14 F&O/MCX symbols
-  scanIntervalMin: number; // 1..240
-  lotsPerTrade: number;
-  maxOpen: number;
-  minConfidence: number;
-  maxSlPct: number;
-  targetPct: number;
-  maxHoldMin: number;
-  autoEntry: boolean;
-  autoExit: boolean;
-  autoRollLowDte: boolean;
-  useAiVerification: boolean;
-  autoRun: boolean;
+  enabled: boolean;
+  intervalMinutes: number; // 1..240, presets [5,15,30,45,60]
+  symbols: string[]; // unique list of NSE/BSE/MCX
+  lotsPerTrade: number; // 1..25
+  maxOpenPositions: number; // 1..6
+  minConfidencePct: number; // 50..90
+  maxSlPct: number; // 6..25
+  targetPct: number; // 12..60
+  maxHoldMinutes: number; // 15..360
+  allowAutoEntry: boolean;
+  allowAutoExit: boolean;
+  rollExpiryUnder2Dte: boolean;
+  chimePreset: SoundPreset;
+  chimeVolume: number; // 0.1..1.0
+  notifyOnEntry: boolean;
+  notifyOnExit: boolean;
+  browserNotifyAlgo: boolean;
   // Equity mode settings preserved
   equityUniverse: 'n50' | 'fno' | 'cmdty' | 'watch';
   equityStrategy: 'signal_engine' | 'supertrend_rsi' | 'pattern_breakout' | 'sma_cross';
@@ -179,33 +213,56 @@ export interface PaperAccountData {
   trades: UnifiedPaperTrade[];
   logs: PaperLogEntry[];
   scanAudits: ScanCycleAuditEntry[];
+  cycleLogs: AlgoCycleLog[]; // latest 500
+  lastCycleAt: string | null;
+  nextCycleAt: string | null;
+  totalCyclesRun: number;
   guardrailMemory: GuardrailMemory;
   algo: AlgoFnoConfig;
 }
 
 export const DEFAULT_PAPER_CAPITAL = 500_000;
-const STORAGE_KEY = 'td_paper_trader_v2';
+export const PAPER_STORAGE_KEY = 'td_paper_trader_v2';
+const STORAGE_KEY = PAPER_STORAGE_KEY;
 
 export const DEFAULT_ALGO_CONFIG: AlgoFnoConfig = {
+  algoSchemaVersion: 2,
   mode: 'fno_ai',
-  watchlist: ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MCX_CRUDEOIL', 'MCX_GOLD', 'MCX_SILVER'],
-  scanIntervalMin: 15,
+  enabled: false,
+  intervalMinutes: 30,
+  symbols: ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX', 'MCX_CRUDEOIL', 'MCX_GOLD', 'MCX_SILVER'],
   lotsPerTrade: 1,
-  maxOpen: 4,
-  minConfidence: 65,
-  maxSlPct: 18,
-  targetPct: 32,
-  maxHoldMin: 90,
-  autoEntry: true,
-  autoExit: true,
-  autoRollLowDte: true,
-  useAiVerification: true,
-  autoRun: false,
+  maxOpenPositions: 2,
+  minConfidencePct: 65,
+  maxSlPct: 15,
+  targetPct: 28,
+  maxHoldMinutes: 90,
+  allowAutoEntry: true,
+  allowAutoExit: true,
+  rollExpiryUnder2Dte: true,
+  chimePreset: 'chime',
+  chimeVolume: 0.55,
+  notifyOnEntry: true,
+  notifyOnExit: true,
+  browserNotifyAlgo: false,
   equityUniverse: 'n50',
   equityStrategy: 'signal_engine',
   riskPct: 1,
   rrRatio: 2,
   allowShorts: true,
+};
+
+const MCX_LEGACY_RENAMES: Record<string, string> = {
+  CRUDEOIL: 'MCX_CRUDEOIL',
+  CRUDEOILM: 'MCX_CRUDEOILM',
+  NATURALGAS: 'MCX_NATURALGAS',
+  NATGASMINI: 'MCX_NATGASMINI',
+  GOLD: 'MCX_GOLD',
+  GOLDM: 'MCX_GOLDM',
+  SILVER: 'MCX_SILVER',
+  SILVERM: 'MCX_SILVERM',
+  COPPER: 'MCX_COPPER',
+  ZINC: 'MCX_ZINC',
 };
 
 function makeInitialPaperState(capital = DEFAULT_PAPER_CAPITAL): PaperAccountData {
@@ -224,6 +281,10 @@ function makeInitialPaperState(capital = DEFAULT_PAPER_CAPITAL): PaperAccountDat
       },
     ],
     scanAudits: [],
+    cycleLogs: [],
+    lastCycleAt: null,
+    nextCycleAt: null,
+    totalCyclesRun: 0,
     guardrailMemory: {
       lastStopOutBySide: {},
       strikeLosses: {},
@@ -233,11 +294,117 @@ function makeInitialPaperState(capital = DEFAULT_PAPER_CAPITAL): PaperAccountDat
   };
 }
 
+/**
+ * Pure one-time migrator from legacy td_paper_trader_v2 payloads to v2 spec schema.
+ * NEVER deletes trades, positions, or cash.
+ */
+export function migratePaperAccountState(raw: Record<string, unknown>): PaperAccountData {
+  const p = raw as Partial<PaperAccountData> & { algo?: Record<string, unknown> };
+  const legacyAlgo = (p.algo || {}) as Record<string, unknown>;
+  const alreadyV2 = legacyAlgo.algoSchemaVersion === 2;
+
+  const rawList = Array.isArray(legacyAlgo.symbols)
+    ? legacyAlgo.symbols
+    : Array.isArray(legacyAlgo.watchlist)
+      ? legacyAlgo.watchlist
+      : DEFAULT_ALGO_CONFIG.symbols;
+  const normalizedSymbols = Array.from(
+    new Set(
+      (rawList as unknown[])
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter(Boolean)
+        .map((s) => MCX_LEGACY_RENAMES[s] || s)
+    )
+  );
+
+  const clampNum = (val: unknown, fallback: number, min: number, max: number) => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+  };
+
+  const presetCandidate = String(legacyAlgo.chimePreset || DEFAULT_ALGO_CONFIG.chimePreset);
+  const validPresets: SoundPreset[] = ['classic', 'bell', 'pulse', 'radar', 'chime', 'off'];
+  const chimePreset: SoundPreset = validPresets.includes(presetCandidate as SoundPreset)
+    ? (presetCandidate as SoundPreset)
+    : 'chime';
+
+  const algo: AlgoFnoConfig = alreadyV2
+    ? {
+        ...DEFAULT_ALGO_CONFIG,
+        ...(legacyAlgo as Partial<AlgoFnoConfig>),
+        algoSchemaVersion: 2,
+        symbols: normalizedSymbols.length ? normalizedSymbols : [...DEFAULT_ALGO_CONFIG.symbols],
+        intervalMinutes: Math.round(clampNum(legacyAlgo.intervalMinutes, 30, 1, 240)),
+        lotsPerTrade: Math.round(clampNum(legacyAlgo.lotsPerTrade, 1, 1, 25)),
+        maxOpenPositions: Math.round(clampNum(legacyAlgo.maxOpenPositions, 2, 1, 6)),
+        minConfidencePct: Math.round(clampNum(legacyAlgo.minConfidencePct, 65, 50, 90)),
+        maxSlPct: clampNum(legacyAlgo.maxSlPct, 15, 6, 25),
+        targetPct: clampNum(legacyAlgo.targetPct, 28, 12, 60),
+        maxHoldMinutes: Math.round(clampNum(legacyAlgo.maxHoldMinutes, 90, 15, 360)),
+        chimePreset,
+        chimeVolume: clampNum(legacyAlgo.chimeVolume, 0.55, 0.1, 1.0),
+      }
+    : {
+        ...DEFAULT_ALGO_CONFIG,
+        algoSchemaVersion: 2,
+        mode: legacyAlgo.mode === 'equity' ? 'equity' : 'fno_ai',
+        enabled: false, // spec default; migrated once safely off
+        intervalMinutes: Math.round(clampNum(legacyAlgo.intervalMinutes ?? legacyAlgo.scanIntervalMin, 30, 1, 240)),
+        symbols: normalizedSymbols.length ? normalizedSymbols : [...DEFAULT_ALGO_CONFIG.symbols],
+        lotsPerTrade: Math.round(clampNum(legacyAlgo.lotsPerTrade, 1, 1, 25)),
+        maxOpenPositions: Math.round(clampNum(legacyAlgo.maxOpenPositions ?? legacyAlgo.maxOpen, 2, 1, 6)),
+        minConfidencePct: Math.round(clampNum(legacyAlgo.minConfidencePct ?? legacyAlgo.minConfidence, 65, 50, 90)),
+        maxSlPct: clampNum(legacyAlgo.maxSlPct, 15, 6, 25),
+        targetPct: clampNum(legacyAlgo.targetPct, 28, 12, 60),
+        maxHoldMinutes: Math.round(clampNum(legacyAlgo.maxHoldMinutes ?? legacyAlgo.maxHoldMin, 90, 15, 360)),
+        allowAutoEntry: legacyAlgo.allowAutoEntry !== undefined ? Boolean(legacyAlgo.allowAutoEntry) : legacyAlgo.autoEntry !== undefined ? Boolean(legacyAlgo.autoEntry) : true,
+        allowAutoExit: legacyAlgo.allowAutoExit !== undefined ? Boolean(legacyAlgo.allowAutoExit) : legacyAlgo.autoExit !== undefined ? Boolean(legacyAlgo.autoExit) : true,
+        rollExpiryUnder2Dte: legacyAlgo.rollExpiryUnder2Dte !== undefined ? Boolean(legacyAlgo.rollExpiryUnder2Dte) : legacyAlgo.autoRollLowDte !== undefined ? Boolean(legacyAlgo.autoRollLowDte) : true,
+        chimePreset,
+        chimeVolume: clampNum(legacyAlgo.chimeVolume, 0.55, 0.1, 1.0),
+        notifyOnEntry: legacyAlgo.notifyOnEntry !== undefined ? Boolean(legacyAlgo.notifyOnEntry) : true,
+        notifyOnExit: legacyAlgo.notifyOnExit !== undefined ? Boolean(legacyAlgo.notifyOnExit) : true,
+        browserNotifyAlgo: Boolean(legacyAlgo.browserNotifyAlgo),
+        equityUniverse:
+          legacyAlgo.equityUniverse === 'fno' || legacyAlgo.equityUniverse === 'cmdty' || legacyAlgo.equityUniverse === 'watch'
+            ? legacyAlgo.equityUniverse
+            : 'n50',
+        equityStrategy:
+          legacyAlgo.equityStrategy === 'supertrend_rsi' ||
+          legacyAlgo.equityStrategy === 'pattern_breakout' ||
+          legacyAlgo.equityStrategy === 'sma_cross'
+            ? legacyAlgo.equityStrategy
+            : 'signal_engine',
+        riskPct: clampNum(legacyAlgo.riskPct, 1, 0.1, 10),
+        rrRatio: clampNum(legacyAlgo.rrRatio, 2, 1, 10),
+        allowShorts: legacyAlgo.allowShorts !== undefined ? Boolean(legacyAlgo.allowShorts) : true,
+      };
+
+  return {
+    initialCapital: Number(p.initialCapital) || DEFAULT_PAPER_CAPITAL,
+    cash: Number.isFinite(p.cash) ? Number(p.cash) : DEFAULT_PAPER_CAPITAL,
+    positions: Array.isArray(p.positions) ? p.positions : [],
+    pendingOrders: Array.isArray(p.pendingOrders) ? p.pendingOrders : [],
+    trades: Array.isArray(p.trades) ? p.trades : [],
+    logs: Array.isArray(p.logs) ? p.logs.slice(0, 150) : [],
+    scanAudits: Array.isArray(p.scanAudits) ? p.scanAudits.slice(0, 200) : [],
+    cycleLogs: Array.isArray(p.cycleLogs) ? p.cycleLogs.slice(0, 500) : [],
+    lastCycleAt: typeof p.lastCycleAt === 'string' ? p.lastCycleAt : null,
+    nextCycleAt: typeof p.nextCycleAt === 'string' ? p.nextCycleAt : null,
+    totalCyclesRun: Number.isFinite(p.totalCyclesRun) ? Number(p.totalCyclesRun) : 0,
+    guardrailMemory: {
+      lastStopOutBySide: p.guardrailMemory?.lastStopOutBySide || {},
+      strikeLosses: p.guardrailMemory?.strikeLosses || {},
+      lastOppositeFlip: p.guardrailMemory?.lastOppositeFlip || {},
+    },
+    algo,
+  };
+}
+
 function loadPaperState(): PaperAccountData {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      // Seamless migration if v1 existed
       const oldRaw = localStorage.getItem('td_paper_trader_v1');
       if (oldRaw) {
         const old = JSON.parse(oldRaw) as Partial<PaperAccountData>;
@@ -258,42 +425,7 @@ function loadPaperState(): PaperAccountData {
       }
       return makeInitialPaperState();
     }
-    const p = JSON.parse(raw) as Partial<PaperAccountData>;
-    return {
-      initialCapital: Number(p.initialCapital) || DEFAULT_PAPER_CAPITAL,
-      cash: Number.isFinite(p.cash) ? Number(p.cash) : DEFAULT_PAPER_CAPITAL,
-      positions: Array.isArray(p.positions) ? p.positions : [],
-      pendingOrders: Array.isArray(p.pendingOrders) ? p.pendingOrders : [],
-      trades: Array.isArray(p.trades) ? p.trades : [],
-      logs: Array.isArray(p.logs) ? p.logs.slice(0, 150) : [],
-      scanAudits: Array.isArray(p.scanAudits) ? p.scanAudits.slice(0, 200) : [],
-      guardrailMemory: {
-        lastStopOutBySide: p.guardrailMemory?.lastStopOutBySide || {},
-        strikeLosses: p.guardrailMemory?.strikeLosses || {},
-        lastOppositeFlip: p.guardrailMemory?.lastOppositeFlip || {},
-      },
-      algo: (() => {
-        const merged = { ...DEFAULT_ALGO_CONFIG, ...(p.algo || {}) };
-        const mcxRenames: Record<string, string> = {
-          CRUDEOIL: 'MCX_CRUDEOIL',
-          CRUDEOILM: 'MCX_CRUDEOILM',
-          NATURALGAS: 'MCX_NATURALGAS',
-          NATGASMINI: 'MCX_NATGASMINI',
-          GOLD: 'MCX_GOLD',
-          GOLDM: 'MCX_GOLDM',
-          SILVER: 'MCX_SILVER',
-          SILVERM: 'MCX_SILVERM',
-          COPPER: 'MCX_COPPER',
-          ZINC: 'MCX_ZINC',
-        };
-        if (Array.isArray(merged.watchlist)) {
-          merged.watchlist = Array.from(
-            new Set(merged.watchlist.map((sym) => mcxRenames[sym.toUpperCase()] || sym.toUpperCase()))
-          );
-        }
-        return merged;
-      })(),
-    };
+    return migratePaperAccountState(JSON.parse(raw) as Record<string, unknown>);
   } catch {
     return makeInitialPaperState();
   }
@@ -352,18 +484,45 @@ export interface PaperContextValue {
     checklist?: ChecklistItem[];
     synthetic?: boolean;
     quoteTs?: number | string | null;
+    entryDelta?: number | null;
+    entryIv?: number | null;
+    entryBid?: number | null;
+    entryAsk?: number | null;
+    entryTrend?: string | null;
+    entryNearestSupport?: number | null;
+    entryNearestSupportDistPct?: number | null;
+    entryNearestResistance?: number | null;
+    entryNearestResistanceDistPct?: number | null;
   }) => { ok: true } | { ok: false; error: string };
   editBracket: (posId: string, sl: number | null, target: number | null) => void;
   cancelPendingOrder: (orderId: string) => void;
-  closePosition: (posId: string, reason?: string, exitOverride?: number, exitLogic?: string, guardrailNote?: string) => void;
+  closePosition: (
+    posId: string,
+    reason?: AlgoExitTrigger | string,
+    exitOverride?: number,
+    exitLogic?: string,
+    guardrailNote?: string,
+    exitMeta?: { exitSpot?: number; exitIv?: number | null; exitTrigger?: AlgoExitTrigger }
+  ) => void;
   squareOffAll: (reason?: string) => void;
   clearTradeLog: () => void;
   clearScanAudits: () => void;
+  clearCycleLogs: () => void;
   clearLogs: () => void;
   resetAccount: (newCapital?: number) => void;
   updateAlgo: <K extends keyof AlgoFnoConfig>(key: K, value: AlgoFnoConfig[K]) => void;
   addLog: (level: PaperLogEntry['level'], message: string) => void;
   addScanAudit: (entry: Omit<ScanCycleAuditEntry, 'id' | 'ts'>) => void;
+  addCycleLog: (entry: Omit<AlgoCycleLog, 'id'>) => void;
+  recordCycleTiming: (patch: { lastCycleAt?: string; nextCycleAt?: string | null; incrementCycles?: boolean }) => void;
+  algoSchedulerState: {
+    running: boolean;
+    countdownSec: number | null;
+    lastStatusText: string | null;
+  };
+  setAlgoSchedulerState: (s: { running: boolean; countdownSec: number | null; lastStatusText: string | null }) => void;
+  registerAlgoRunner: (fn: (() => Promise<void>) | null) => void;
+  runAlgoCycleNow: () => Promise<void>;
   orderDraft: PaperOrderDraft | null;
   setOrderDraft: (draft: PaperOrderDraft | null) => void;
   serverSafetyStatus: {
@@ -435,6 +594,21 @@ export function PaperProvider({
 
   const soundRef = useRef(soundSettings);
   soundRef.current = soundSettings;
+  const closedIdsRef = useRef<Set<string>>(new Set());
+  const algoRunnerRef = useRef<(() => Promise<void>) | null>(null);
+  const [algoSchedulerState, setAlgoSchedulerState] = useState<{
+    running: boolean;
+    countdownSec: number | null;
+    lastStatusText: string | null;
+  }>({ running: false, countdownSec: null, lastStatusText: null });
+
+  const registerAlgoRunner = useCallback((fn: (() => Promise<void>) | null) => {
+    algoRunnerRef.current = fn;
+  }, []);
+
+  const runAlgoCycleNow = useCallback(async () => {
+    if (algoRunnerRef.current) await algoRunnerRef.current();
+  }, []);
 
   const setSoundSettings = useCallback((s: SoundSettings) => {
     setSoundState(s);
@@ -600,6 +774,25 @@ export function PaperProvider({
     }));
   }, []);
 
+  const addCycleLog = useCallback((entry: Omit<AlgoCycleLog, 'id'>) => {
+    setAccount((prev) => ({
+      ...prev,
+      cycleLogs: [{ id: uid(), ...entry }, ...(prev.cycleLogs || [])].slice(0, 500),
+    }));
+  }, []);
+
+  const recordCycleTiming = useCallback(
+    (patch: { lastCycleAt?: string; nextCycleAt?: string | null; incrementCycles?: boolean }) => {
+      setAccount((prev) => ({
+        ...prev,
+        lastCycleAt: patch.lastCycleAt !== undefined ? patch.lastCycleAt : prev.lastCycleAt,
+        nextCycleAt: patch.nextCycleAt !== undefined ? patch.nextCycleAt : prev.nextCycleAt,
+        totalCyclesRun: patch.incrementCycles ? (prev.totalCyclesRun || 0) + 1 : prev.totalCyclesRun || 0,
+      }));
+    },
+    []
+  );
+
   const applyClose = useCallback(
     (
       prev: PaperAccountData,
@@ -607,8 +800,19 @@ export function PaperProvider({
       exitPrice: number,
       reason: string,
       exitLogic?: string,
-      guardrailNote?: string
-    ): { next: PaperAccountData; trade: UnifiedPaperTrade } => {
+      guardrailNote?: string,
+      exitMeta?: { exitSpot?: number; exitIv?: number | null; exitTrigger?: AlgoExitTrigger }
+    ): { next: PaperAccountData; trade: UnifiedPaperTrade | null } => {
+      // Idempotency: ensure one position closes at most once even across client/server races
+      if (closedIdsRef.current.has(pos.id) || !prev.positions.some((p) => p.id === pos.id)) {
+        return { next: prev, trade: null };
+      }
+      closedIdsRef.current.add(pos.id);
+      if (closedIdsRef.current.size > 500) {
+        const oldest = closedIdsRef.current.values().next().value;
+        if (oldest) closedIdsRef.current.delete(oldest);
+      }
+
       const entryNotional = pos.entryPrice * pos.qty;
       const exitNotional = exitPrice * pos.qty;
       const grossPnl =
@@ -620,12 +824,13 @@ export function PaperProvider({
       const charges = estimateIndianCharges(pos.segment, buyTurn, sellTurn, Boolean(pos.isOption)).total;
       const netPnl = grossPnl - charges;
       const pnlPct = entryNotional > 0 ? (netPnl / entryNotional) * 100 : 0;
-      const exitSpot = getUnderlyingSpot(pos.symbol) ?? undefined;
+      const exitSpot = exitMeta?.exitSpot ?? getUnderlyingSpot(pos.symbol) ?? undefined;
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
 
       const trade: UnifiedPaperTrade = {
         id: uid(),
+        positionId: pos.id,
         symbol: pos.symbol,
         contractSymbol: pos.contractSymbol,
         side: pos.side,
@@ -638,6 +843,8 @@ export function PaperProvider({
         exitPrice,
         entrySpot: pos.entrySpot,
         exitSpot,
+        sl: pos.sl,
+        target: pos.target,
         grossPnl,
         charges,
         pnl: netPnl,
@@ -646,6 +853,7 @@ export function PaperProvider({
         closedAt: nowIso,
         strategy: pos.strategy,
         reason,
+        exitTrigger: exitMeta?.exitTrigger || reason,
         segment: pos.segment,
         dteAtEntry: pos.dteAtEntry,
         directionNote: pos.directionNote,
@@ -653,9 +861,18 @@ export function PaperProvider({
         exitLogic: exitLogic || reason,
         guardrailNote,
         checklist: pos.checklist,
+        entryDelta: pos.entryDelta ?? null,
+        entryIv: pos.entryIv ?? null,
+        entryBid: pos.entryBid ?? null,
+        entryAsk: pos.entryAsk ?? null,
+        entryTrend: pos.entryTrend ?? null,
+        entryNearestSupport: pos.entryNearestSupport ?? null,
+        entryNearestSupportDistPct: pos.entryNearestSupportDistPct ?? null,
+        entryNearestResistance: pos.entryNearestResistance ?? null,
+        entryNearestResistanceDistPct: pos.entryNearestResistanceDistPct ?? null,
+        exitIv: exitMeta?.exitIv ?? null,
       };
 
-      // Update guardrail cooldown memory on stop-outs / losses
       const memory: GuardrailMemory = {
         lastStopOutBySide: { ...prev.guardrailMemory.lastStopOutBySide },
         strikeLosses: { ...prev.guardrailMemory.strikeLosses },
@@ -747,12 +964,12 @@ export function PaperProvider({
         return { ok: false, error: `Insufficient cash (₹${Math.round(account.cash).toLocaleString('en-IN')} available).` };
       }
 
-      // Prompt 8 Item D: daily loss limit blocks new paper orders
-      const todayIso = new Date().toISOString().slice(0, 10);
+      // Daily loss limit (3%) in IST day
+      const todayIst = getIstParts().dateStr;
       const realizedToday = account.trades
-        .filter((t) => (t.closedAt || '').slice(0, 10) === todayIso)
+        .filter((t) => getIstParts(new Date(t.closedAt)).dateStr === todayIst)
         .reduce((acc, t) => acc + (Number(t.pnl) || 0), 0);
-      const dailyLossLimitAmt = (account.initialCapital || DEFAULT_PAPER_CAPITAL) * 0.03; // 3% default per config/market-rules.json
+      const dailyLossLimitAmt = (account.initialCapital || DEFAULT_PAPER_CAPITAL) * 0.03;
       if (realizedToday <= -dailyLossLimitAmt) {
         return {
           ok: false,
@@ -844,6 +1061,15 @@ export function PaperProvider({
         directionNote: draft.directionNote,
         entryLogic: draft.entryLogic,
         checklist: draft.checklist,
+        entryDelta: draft.entryDelta ?? null,
+        entryIv: draft.entryIv ?? null,
+        entryBid: draft.entryBid ?? null,
+        entryAsk: draft.entryAsk ?? null,
+        entryTrend: draft.entryTrend ?? null,
+        entryNearestSupport: draft.entryNearestSupport ?? null,
+        entryNearestSupportDistPct: draft.entryNearestSupportDistPct ?? null,
+        entryNearestResistance: draft.entryNearestResistance ?? null,
+        entryNearestResistanceDistPct: draft.entryNearestResistanceDistPct ?? null,
       };
       setAccount((prev) => ({
         ...prev,
@@ -894,10 +1120,17 @@ export function PaperProvider({
   }, []);
 
   const closePosition = useCallback(
-    (posId: string, reason = 'Manual close', exitOverride?: number, exitLogic?: string, guardrailNote?: string) => {
+    (
+      posId: string,
+      reason: AlgoExitTrigger | string = 'Manual',
+      exitOverride?: number,
+      exitLogic?: string,
+      guardrailNote?: string,
+      exitMeta?: { exitSpot?: number; exitIv?: number | null; exitTrigger?: AlgoExitTrigger }
+    ) => {
       setAccount((prev) => {
         const pos = prev.positions.find((p) => p.id === posId);
-        if (!pos) return prev;
+        if (!pos || closedIdsRef.current.has(posId)) return prev;
         const q = getPositionQuote(pos);
         const exitPx = exitOverride && exitOverride > 0 ? exitOverride : q.ltp;
         if (!exitPx || exitPx <= 0 || (!exitOverride && q.stale)) {
@@ -915,7 +1148,7 @@ export function PaperProvider({
             ].slice(0, 150),
           };
         }
-        return applyClose(prev, pos, exitPx, reason, exitLogic, guardrailNote).next;
+        return applyClose(prev, pos, exitPx, reason, exitLogic, guardrailNote, exitMeta).next;
       });
     },
     [applyClose, getPositionQuote]
@@ -968,6 +1201,10 @@ export function PaperProvider({
 
   const clearScanAudits = useCallback(() => {
     setAccount((prev) => ({ ...prev, scanAudits: [] }));
+  }, []);
+
+  const clearCycleLogs = useCallback(() => {
+    setAccount((prev) => ({ ...prev, cycleLogs: [] }));
   }, []);
 
   const clearLogs = useCallback(() => {
@@ -1045,25 +1282,47 @@ export function PaperProvider({
         if (!q.ltp || q.ltp <= 0 || q.stale) continue;
         const ltp = q.ltp;
 
-        let reason: string | null = null;
+        let reason: AlgoExitTrigger | null = null;
         if (pos.side === 'BUY') {
-          if (pos.sl !== null && ltp <= pos.sl) reason = 'Stop-Loss hit';
-          else if (pos.target !== null && ltp >= pos.target) reason = 'Target hit';
+          if (pos.sl !== null && ltp <= pos.sl) reason = 'Stop-Loss Hit';
+          else if (pos.target !== null && ltp >= pos.target) reason = 'Target Hit';
         } else {
-          if (pos.sl !== null && ltp >= pos.sl) reason = 'Stop-Loss hit';
-          else if (pos.target !== null && ltp <= pos.target) reason = 'Target hit';
+          if (pos.sl !== null && ltp >= pos.sl) reason = 'Stop-Loss Hit';
+          else if (pos.target !== null && ltp <= pos.target) reason = 'Target Hit';
+        }
+
+        if (!reason && pos.isOption) {
+          const mktGroup = pos.symbol.toUpperCase().startsWith('MCX_') ? 'MCX' : 'INDEX';
+          if (getMarketSession(mktGroup).isEodSquareOff) {
+            reason = 'EOD Square-Off';
+          }
         }
 
         if (!reason && pos.maxHoldMin && pos.maxHoldMin > 0) {
           const holdMin = (Date.now() - new Date(pos.openedAt).getTime()) / 60_000;
-          if (holdMin >= pos.maxHoldMin) {
-            reason = `Time-Stop (${Math.round(holdMin)}m ≥ ${pos.maxHoldMin}m)`;
+          const pnlPct =
+            pos.entryPrice > 0
+              ? pos.side === 'BUY'
+                ? ((ltp - pos.entryPrice) / pos.entryPrice) * 100
+                : ((pos.entryPrice - ltp) / pos.entryPrice) * 100
+              : 0;
+          // Override #7 / spec: Time-stop ONLY if unrealized P&L <= +5%
+          if (holdMin >= pos.maxHoldMin && pnlPct <= 5) {
+            reason = 'Algo Time-Stop';
           }
         }
 
         if (reason) {
           changed = true;
-          state = applyClose(state, pos, ltp, reason, `Hard bracket / time-stop triggered @ ${ltp.toFixed(2)}`, 'Capital protection exit (does not define script direction)').next;
+          state = applyClose(
+            state,
+            pos,
+            ltp,
+            reason,
+            `Hard bracket / time-stop triggered @ ${ltp.toFixed(2)}`,
+            'Capital protection exit (does not define script direction)',
+            { exitTrigger: reason }
+          ).next;
         }
       }
       return changed ? state : prev;
@@ -1173,9 +1432,13 @@ export function PaperProvider({
               target: p.target,
               openedAt: p.openedAt,
               isOption: p.isOption,
+              optionType: p.optionType,
+              strike: p.strike,
+              expiryIso: p.expiryIso,
               maxHoldMin: p.maxHoldMin,
               dteAtEntry: p.dteAtEntry,
             })),
+            closedAckIds: Array.from(closedIdsRef.current),
           }),
         });
         if (!resp.ok) return;
@@ -1290,11 +1553,18 @@ export function PaperProvider({
     squareOffAll,
     clearTradeLog,
     clearScanAudits,
+    clearCycleLogs,
     clearLogs,
     resetAccount,
     updateAlgo,
     addLog,
     addScanAudit,
+    addCycleLog,
+    recordCycleTiming,
+    algoSchedulerState,
+    setAlgoSchedulerState,
+    registerAlgoRunner,
+    runAlgoCycleNow,
     orderDraft,
     setOrderDraft,
     serverSafetyStatus,

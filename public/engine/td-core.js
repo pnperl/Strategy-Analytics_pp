@@ -329,6 +329,46 @@
       D.cache.delete(id + '|1W');
     }
   };
+  D._dailyGapFetched = new Map();
+  D.mergeDailyBars = function (id, bars) {
+    if (!id || !Array.isArray(bars) || !bars.length) return 0;
+    const key1D = id + '|1D';
+    const base = D.cache.has(key1D) ? D.cache.get(key1D) : (D.user[id] || D.raw(id, '1D'));
+    if (!base || !base.n) return 0;
+    const byDay = new Map();
+    for (let i = 0; i < base.n; i++) {
+      const day = Math.floor(base.t[i] / 86400000);
+      byDay.set(day, { t: base.t[i], o: base.o[i], h: base.h[i], l: base.l[i], c: base.c[i], v: base.v[i] });
+    }
+    let added = 0;
+    let updated = 0;
+    const lastBaseDay = Math.floor(base.t[base.n - 1] / 86400000);
+    for (const b of bars) {
+      if (!b || !isFinite(b.t) || !isFinite(b.c) || b.c <= 0 || !isFinite(b.o) || !isFinite(b.h) || !isFinite(b.l)) continue;
+      const day = Math.floor(b.t / 86400000);
+      if (day < lastBaseDay) continue; // only refresh/fill tail from last snapshot bar forward
+      const rec = {
+        t: day * 86400000,
+        o: Number(b.o),
+        h: Math.max(Number(b.h), Number(b.o), Number(b.c)),
+        l: Math.min(Number(b.l), Number(b.o), Number(b.c)),
+        c: Number(b.c),
+        v: Number(b.v) || 0
+      };
+      if (!byDay.has(day)) { byDay.set(day, rec); added++; }
+      else { byDay.set(day, rec); updated++; }
+    }
+    if (!added && !updated) return 0;
+    const sorted = Array.from(byDay.entries()).sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+    const n = sorted.length;
+    const nt = new Float64Array(n), no = new Float64Array(n), nh = new Float64Array(n), nl = new Float64Array(n), nc = new Float64Array(n), nv = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      nt[i] = sorted[i].t; no[i] = sorted[i].o; nh[i] = sorted[i].h; nl[i] = sorted[i].l; nc[i] = sorted[i].c; nv[i] = sorted[i].v;
+    }
+    D.cache.set(key1D, { id, t: nt, o: no, h: nh, l: nl, c: nc, v: nv, n, _live: true });
+    D.cache.delete(id + '|1W');
+    return added;
+  };
   D.applyLiveQuotes = function (ticks, source, updatedAt, asofDate) {
     if (!ticks || typeof ticks !== 'object') return 0;
     let applied = 0;
@@ -2378,12 +2418,48 @@
       if (st.hover !== null && st.hover >= n) st.hover = n - 1;
     }
 
+    function maybeBackfillDailyGap(symId) {
+      if (st.tf !== '1D' || !st.full || !st.full.n || typeof fetch !== 'function') return;
+      const lastDate = isoAtBar(st.full, st.full.n - 1, '1D');
+      let todayIst = '';
+      try { todayIst = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); } catch (e) { return; }
+      if (!lastDate || !todayIst) return;
+      const gapDays = (Date.parse(todayIst + 'T00:00:00Z') - Date.parse(lastDate + 'T00:00:00Z')) / 86400000;
+      if (gapDays < 1) return;
+      const prevFetch = D._dailyGapFetched.get(symId) || 0;
+      if (Date.now() - prevFetch < 5 * 60_000) return;
+      D._dailyGapFetched.set(symId, Date.now());
+      const fromDay = new Date(Date.parse(lastDate + 'T00:00:00Z') - 86400000 * 3).toISOString().slice(0, 10);
+      fetch('/api/live/daily-gap?symbol=' + encodeURIComponent(symId) + '&from=' + encodeURIComponent(fromDay), { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => {
+          if (!d || !d.ok || !Array.isArray(d.bars) || !d.bars.length) return;
+          if (st.id !== symId || st.tf !== '1D') return;
+          const prevLen = st.full ? st.full.n : 0;
+          const wasAtEnd = st.i1 === undefined || st.i1 >= prevLen - 2;
+          const added = D.mergeDailyBars(symId, d.bars);
+          if (added > 0 || d.bars.length > 0) {
+            st.full = D.series(symId, '1D');
+            if (st.endIdx === null && wasAtEnd && st.full) {
+              const vis = Math.max(40, Math.min(st.full.n, (st.i1 !== undefined && st.i0 !== undefined ? (st.i1 - st.i0 + 1) : 108)));
+              st.i1 = st.full.n - 1;
+              st.i0 = Math.max(0, st.i1 - vis + 1);
+            }
+            recomputeSlice(false, false);
+            schedule();
+            if (opts.onUpdate) opts.onUpdate();
+          }
+        })
+        .catch(() => {});
+    }
+
     function load(keepEnd) {
       st.full = D.series(st.id, st.tf);
       if (!keepEnd) { st.endIdx = null; st.anchor = null; }
       st.drawings = (U.store.get('drawings', {}))[st.id + '|' + st.tf] || [];
       recomputeSlice(true, false);
       if (st.full) { const info = D.info(st.id); st.lot = info && info.lot; }
+      if (!keepEnd && st.tf === '1D') maybeBackfillDailyGap(st.id);
     }
     function saveDrawings() { const all = U.store.get('drawings', {}); all[st.id + '|' + st.tf] = st.drawings; U.store.set('drawings', all); }
 
@@ -2703,6 +2779,18 @@
     }
 
     function draw() {
+      const rNow = wrap.getBoundingClientRect();
+      if (rNow.width >= 120 && rNow.height >= 120) {
+        const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+        if (Math.abs(rNow.width - W) > 2 || Math.abs(rNow.height - H) > 2 || Math.abs(nextDpr - dpr) > 0.01) {
+          W = rNow.width;
+          H = rNow.height;
+          dpr = nextDpr;
+          cv.width = Math.round(W * dpr);
+          cv.height = Math.round(H * dpr);
+          g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+      }
       if (!st.s) {
         g.clearRect(0, 0, W, H);
         g.fillStyle = TXT; g.font = '14px sans-serif'; g.textAlign = 'center';
@@ -3194,11 +3282,22 @@
       return events.sort((a, b) => b.barIdx - a.barIdx);
     }
 
-    function resize() {
-      const r = wrap.getBoundingClientRect(); W = Math.max(240, r.width); H = Math.max(280, r.height); dpr = window.devicePixelRatio || 1;
-      cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    function resize(force) {
+      const r = wrap.getBoundingClientRect();
+      // Never shrink the canvas buffer when container is hidden (display:none -> 0x0) or mid-transition
+      if (!r || r.width < 120 || r.height < 120) return;
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (!force && Math.abs(r.width - W) < 1 && Math.abs(r.height - H) < 1 && Math.abs(nextDpr - dpr) < 0.01) return;
+      W = r.width;
+      H = r.height;
+      dpr = nextDpr;
+      cv.width = Math.round(W * dpr);
+      cv.height = Math.round(H * dpr);
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
       schedule();
     }
+    const onWinResize = () => resize(false);
+    window.addEventListener('resize', onWinResize);
     let prevBodyOverflow = '';
     function onFsKey(e) {
       const tag = (e.target && e.target.tagName) || '';
@@ -3223,11 +3322,11 @@
         window.removeEventListener('keydown', onFsKey);
       }
       toolsRender();
-      requestAnimationFrame(() => resize());
-      setTimeout(() => resize(), 140);
+      requestAnimationFrame(() => resize(true));
+      setTimeout(() => resize(true), 160);
     }
-    const ro = new ResizeObserver(() => resize()); ro.observe(wrap);
-    load(false); toolsRender(); resize();
+    const ro = new ResizeObserver(() => resize(false)); ro.observe(wrap);
+    load(false); toolsRender(); resize(true);
     return {
       setSymbol(id) { st.id = id; load(false); toolsRender(); schedule(); if (opts.onUpdate) opts.onUpdate(); },
       setTF(tf) { if (D.hasTF(st.id, tf)) { st.tf = tf; load(false); toolsRender(); schedule(); if (opts.onUpdate) opts.onUpdate(); } },
@@ -3236,6 +3335,7 @@
       setAnchor(info) { st.anchor = info || null; schedule(); },
       getAnchor() { return st.anchor; },
       setYScale(v) { st.yScale = Math.max(0.45, Math.min(4.0, v)); schedule(); },
+      syncSize() { resize(true); },
       toggleFullscreen,
       attachBottomBar(el) { if (el) root.appendChild(el); },
       getEndIndex() { return st.endIdx !== null ? st.endIdx : (st.full ? st.full.n - 1 : 0); },
@@ -3249,7 +3349,7 @@
       get id() { return st.id; }, get tf() { return st.tf; },
       setPatternFilter(list) { st.patternFilter = list || []; schedule(); },
       overlay(key, v) { st.overlays[key] = v === undefined ? !st.overlays[key] : v; toolsRender(); schedule(); },
-      redraw: schedule, destroy() { if (st.fullscreen) toggleFullscreen(false); ro.disconnect(); root.remove(); }
+      redraw: schedule, destroy() { if (st.fullscreen) toggleFullscreen(false); window.removeEventListener('resize', onWinResize); ro.disconnect(); root.remove(); }
     };
   };
 

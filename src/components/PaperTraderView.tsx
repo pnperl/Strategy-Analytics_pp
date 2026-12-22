@@ -14,25 +14,18 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { getAuthHeaders } from '../lib/authClient';
 import {
   FNO_SYMBOLS,
-  QUOTE_MAX_AGE_MS,
-  computeVerifiedMultiTfSr,
   diagnoseLosingTrade,
   estimateIndianCharges,
-  evaluateEntryGuardrails,
   formatCompactINR,
   formatOptPx,
   getChargeRateTableMeta,
-  getFnoSpec,
-  getMarketSession,
-  isQuoteFresh,
-  scoreMultiFactorDirection,
-  selectActiveExpiry,
-  type OptionChainSnapshot,
-  type OptionLeg,
 } from '../lib/fnoCore';
+import {
+  requestDesktopNotificationPermission,
+  type SoundPreset,
+} from '../lib/soundAlerts';
 import {
   DEFAULT_PAPER_CAPITAL,
   type PaperOrderSide,
@@ -85,25 +78,24 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
 }) => {
   const {
     account,
-    liveSpotPrices,
     getPositionQuote,
     getUnderlyingSpot,
-    refreshContractLiveQuote,
     placeOrder,
     editBracket,
     cancelPendingOrder,
     closePosition,
     squareOffAll,
     clearTradeLog,
-    clearScanAudits,
+    clearCycleLogs,
     clearLogs,
     resetAccount,
     updateAlgo,
     addLog,
-    addScanAudit,
     orderDraft,
     setOrderDraft,
     serverSafetyStatus,
+    algoSchedulerState,
+    runAlgoCycleNow,
     rulesLoaded,
     rulesStatus,
     rulesError,
@@ -151,6 +143,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
   const [orderError, setOrderError] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
   const [lastScanText, setLastScanText] = useState<string | null>(null);
+  const [newWatchSym, setNewWatchSym] = useState('');
 
   const symWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -282,448 +275,95 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
     if (!res.ok) setOrderError(res.error);
   };
 
-  // Run Autonomous AI Algo-F&O Trader (or legacy Equity scan)
+  // Run Autonomous AI Algo-F&O Trader (delegated to app-level useAlgoScheduler) or Equity scan
   const runAlgoScan = useCallback(async () => {
+    const cfg = account.algo;
+    if (cfg.mode !== 'equity') {
+      await runAlgoCycleNow();
+      return;
+    }
+
     setScanning(true);
     try {
-      const cfg = account.algo;
-
-      if (cfg.mode === 'equity') {
-        const TD = window.TD;
-        if (!TD?.data?.S) return;
-        const symbols =
-          cfg.equityUniverse === 'cmdty'
-            ? Object.keys(TD.data.S.s).filter((k) => TD.data.S!.s[k]?.k === 'cmdty')
-            : TD.app.universe(cfg.equityUniverse).slice(0, 60);
-        const openSet = new Set(account.positions.map((p) => p.symbol));
-        const slots = Math.max(0, cfg.maxOpen - account.positions.length);
-        let entered = 0;
-
-        for (const sym of symbols) {
-          if (entered >= slots || openSet.has(sym)) continue;
-          const plan = TD.signals?.evaluate?.(sym, '1D');
-          if (!plan || plan.confidence < cfg.minConfidence) continue;
-          if (plan.action !== 'BUY' && !(cfg.allowShorts && plan.action === 'SELL')) continue;
-          const px = getUnderlyingSpot(sym);
-          if (!px) continue;
-          const slFrac = Math.max(0.005, cfg.maxSlPct / 100);
-          const sl = plan.action === 'BUY' ? (plan.stop && plan.stop < px ? plan.stop : px * (1 - slFrac)) : (plan.stop && plan.stop > px ? plan.stop : px * (1 + slFrac));
-          const tg = plan.action === 'BUY' ? px * (1 + slFrac * cfg.rrRatio) : px * (1 - slFrac * cfg.rrRatio);
-          const riskAmt = metrics.equity * (cfg.riskPct / 100);
-          const qty = Math.max(1, Math.min(Math.floor(account.cash / px), Math.floor(riskAmt / Math.max(Math.abs(px - sl), px * 0.005))));
-          if (qty < 1) continue;
-          const res = placeOrder({
-            symbol: sym,
-            side: plan.action,
-            orderType: 'MARKET',
-            qty,
-            price: px,
-            sl: Number(sl.toFixed(2)),
-            target: Number(tg.toFixed(2)),
-            strategy: `Equity Algo (${cfg.equityStrategy})`,
-            segment: 'EQUITY',
-          });
-          if (res.ok) entered++;
-        }
-        const msg = `Equity scan checked ${symbols.length} symbols — entered ${entered} trade(s).`;
-        setLastScanText(msg);
-        addLog('info', msg);
-        return;
-      }
-
-      // Autonomous AI F&O / MCX Mode
-      const watch = cfg.watchlist.length ? cfg.watchlist : ['NIFTY'];
-      const openSlots = Math.max(0, cfg.maxOpen - account.positions.length);
+      const TD = window.TD;
+      if (!TD?.data?.S) return;
+      const symbols =
+        cfg.equityUniverse === 'cmdty'
+          ? Object.keys(TD.data.S.s).filter((k) => TD.data.S!.s[k]?.k === 'cmdty')
+          : TD.app.universe(cfg.equityUniverse).slice(0, 60);
+      const openSet = new Set(account.positions.map((p) => p.symbol));
+      const slots = Math.max(0, cfg.maxOpenPositions - account.positions.length);
       let entered = 0;
-      let skipped = 0;
-      let pausedMarkets = 0;
 
-      // Step 1: Auto-Exit review on open option positions with 12m early-churn hold hysteresis
-      if (cfg.autoExit) {
-        for (const pos of [...account.positions]) {
-          if (!pos.isOption) continue;
-          const spec = getFnoSpec(pos.symbol);
-          const sess = getMarketSession(spec.marketGroup);
-          const holdMin = (Date.now() - new Date(pos.openedAt).getTime()) / 60_000;
-          const posQuote = getPositionQuote(pos);
-          const ltp = posQuote.ltp;
-
-          if (sess.isEodSquareOff) {
-            const freshExit = await refreshContractLiveQuote({
-              symbol: pos.symbol,
-              expiry: pos.expiryIso,
-              strike: pos.strike,
-              type: pos.optionType,
-              contractSymbol: pos.contractSymbol,
-            });
-            const exitPx = freshExit?.ltp ?? (!posQuote.stale ? ltp : null);
-            if (!exitPx || exitPx <= 0) {
-              addLog('warn', `EOD exit skipped for ${pos.contractSymbol || pos.symbol}: no fresh quote (marked STALE; kept open).`);
-              continue;
-            }
-            closePosition(
-              pos.id,
-              'EOD Square-Off (final 15m)',
-              exitPx,
-              `Mandatory EOD risk exit (${freshExit?.sourceLabel || 'fresh quote'})`,
-              'Protects capital from overnight gap risk'
-            );
-            continue;
-          }
-
-          if (!ltp || ltp <= 0 || posQuote.stale) continue;
-          const drawPct = ((ltp - pos.entryPrice) / Math.max(pos.entryPrice, 0.01)) * 100;
-
-          // Reversal check uses real live chain & candles only (no synthetic fallback)
-          try {
-            const [cResp, bResp] = await Promise.all([
-              fetch(`/api/option-chain?symbol=${encodeURIComponent(spec.id)}&count=8&mode=groww`, { cache: 'no-store' }),
-              fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=15m&mode=groww`, { cache: 'no-store' }),
-            ]);
-            const cd = await cResp.json().catch(() => null);
-            const bd = await bResp.json().catch(() => null);
-            if (!cResp.ok || !cd?.ok || cd.synthetic || !Array.isArray(cd.rows) || !cd.rows.length) continue;
-            if (sess.isOpen && !isQuoteFresh(cd.updatedAt, QUOTE_MAX_AGE_MS)) continue;
-            const totalCeOiChg = cd.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
-            const totalPeOiChg = cd.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
-            const ch: OptionChainSnapshot = {
-              symbol: cd.symbol,
-              spec: { ...spec, lotSize: Number(cd.lotSize) || spec.lotSize },
-              spot: Number(cd.spot),
-              prevClose: Number(cd.spotPrevClose) || Number(cd.spot),
-              dayChgPct: Number(cd.dayChgPct) || 0,
-              expiry: { dateIso: cd.expiry, label: cd.expiryLabel || cd.expiry, shortLabel: cd.expiryLabel || cd.expiry, dte: Number(cd.dteDays) || 0, isLowDte: Number(cd.dteDays) <= 2 },
-              source: cd.sourceLabel || 'Groww Live',
-              synthetic: false,
-              updatedAt: cd.updatedAt,
-              atmStrike: Number(cd.atm),
-              rows: cd.rows,
-              totalCeOi: Number(cd.totalCeOi) || 0,
-              totalPeOi: Number(cd.totalPeOi) || 0,
-              totalCeOiChg,
-              totalPeOiChg,
-              pcr: Number(cd.pcr) || 0,
-              oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 0,
-              netPeMinusCeOiChg: Number(cd.netPeMinusCeOiChg) || 0,
-              maxPainStrike: Number(cd.maxPainStrike) || 0,
-              callWallStrike: Number(cd.callWallStrike) || 0,
-              putWallStrike: Number(cd.putWallStrike) || 0,
-              maxCeOi: Number(cd.maxCeOi) || 0,
-              maxPeOi: Number(cd.maxPeOi) || 0,
-              freshCallWriteStrikes: [],
-              freshPutWriteStrikes: [],
-            };
-            const c15 = bd?.ok && !bd?.synthetic && Array.isArray(bd.candles) ? bd.candles : [];
-            const dir = scoreMultiFactorDirection(ch, c15);
-            const fullOpposite =
-              (pos.optionType === 'CE' && dir.bias === 'BEAR' && Math.abs(dir.score) >= 3) ||
-              (pos.optionType === 'PE' && dir.bias === 'BULL' && Math.abs(dir.score) >= 3);
-
-            if (fullOpposite && (holdMin >= 12 || drawPct <= -6)) {
-              const freshExit = await refreshContractLiveQuote({
-                symbol: pos.symbol,
-                expiry: pos.expiryIso,
-                strike: pos.strike,
-                type: pos.optionType,
-                contractSymbol: pos.contractSymbol,
-              });
-              if (!freshExit?.ltp || freshExit.ltp <= 0) {
-                addLog('warn', `Opposite-trend exit skipped for ${pos.contractSymbol || pos.symbol}: no fresh quote (kept open).`);
-                continue;
-              }
-              closePosition(
-                pos.id,
-                'AI Opposite-Trend Exit',
-                freshExit.ltp,
-                `Full opposite trend (${dir.directionNote})`,
-                holdMin < 12 ? 'Drawdown ≤ -6% bypassed 12m grace' : 'After 12m hysteresis window'
-              );
-            }
-          } catch {
-            // Keep position open on feed failure
-          }
-        }
-      }
-
-      // Step 2: Evaluate each F&O/MCX watchlist symbol (real fresh live data only)
-      for (const sym of watch) {
-        const spec = getFnoSpec(sym);
-        const sess = getMarketSession(spec.marketGroup);
-        if (!sess.isOpen) {
-          pausedMarkets++;
-          addScanAudit({
-            symbol: sym,
-            spot: getUnderlyingSpot(sym) || 0,
-            pcr: 0,
-            expiry: '-',
-            dte: 0,
-            directionNote: 'Market closed',
-            action: 'PAUSED',
-            guardrailNote: sess.detail,
-            checklist: [],
-            aiModel: 'deterministic-fast-path',
-          });
-          continue;
-        }
-
-        const exp = selectActiveExpiry(spec, null, cfg.autoRollLowDte);
-        let ch: OptionChainSnapshot | null = null;
-        let c15: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
-        let c5: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }> = [];
-        try {
-          const [cResp, b15Resp, b5Resp] = await Promise.all([
-            fetch(`/api/option-chain?symbol=${encodeURIComponent(spec.id)}&count=10&mode=groww&forceFresh=1`, { cache: 'no-store' }),
-            fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=15m&mode=groww`, { cache: 'no-store' }),
-            fetch(`/api/candles?symbol=${encodeURIComponent(spec.id)}&interval=5m&mode=groww`, { cache: 'no-store' }),
-          ]);
-          const cd = await cResp.json().catch(() => null);
-          const b15 = await b15Resp.json().catch(() => null);
-          const b5 = await b5Resp.json().catch(() => null);
-          if (!cResp.ok || !cd?.ok || cd.synthetic || !Array.isArray(cd.rows) || !cd.rows.length || !isQuoteFresh(cd.updatedAt, QUOTE_MAX_AGE_MS)) {
-            skipped++;
-            addScanAudit({
-              symbol: sym,
-              spot: 0,
-              pcr: 0,
-              expiry: '-',
-              dte: 0,
-              directionNote: 'Feed unavailable / stale',
-              action: 'WAIT',
-              guardrailNote: cd?.reason || cd?.error || 'Live quote missing or older than 60s',
-              checklist: [],
-              aiModel: 'deterministic-fast-path',
-            });
-            continue;
-          }
-          const totalCeOiChg = cd.rows.reduce((s: number, r: { ce: { oiChg: number } }) => s + (r.ce.oiChg || 0), 0);
-          const totalPeOiChg = cd.rows.reduce((s: number, r: { pe: { oiChg: number } }) => s + (r.pe.oiChg || 0), 0);
-          ch = {
-            symbol: cd.symbol,
-            spec: { ...spec, lotSize: Number(cd.lotSize) || spec.lotSize },
-            spot: Number(cd.spot),
-            prevClose: Number(cd.spotPrevClose) || Number(cd.spot),
-            dayChgPct: Number(cd.dayChgPct) || 0,
-            expiry: { dateIso: cd.expiry, label: cd.expiryLabel || cd.expiry, shortLabel: cd.expiryLabel || cd.expiry, dte: Number(cd.dteDays) || exp.dte, isLowDte: Number(cd.dteDays) <= 2 },
-            source: cd.sourceLabel || 'Groww Live',
-            synthetic: false,
-            updatedAt: cd.updatedAt,
-            atmStrike: Number(cd.atm),
-            rows: cd.rows as Array<{ strike: number; isAtm: boolean; ce: OptionLeg; pe: OptionLeg }>,
-            totalCeOi: Number(cd.totalCeOi) || 0,
-            totalPeOi: Number(cd.totalPeOi) || 0,
-            totalCeOiChg,
-            totalPeOiChg,
-            pcr: Number(cd.pcr) || 0,
-            oiChgPcr: Math.abs(totalCeOiChg) > 0 ? Number((totalPeOiChg / Math.abs(totalCeOiChg)).toFixed(2)) : 0,
-            netPeMinusCeOiChg: Number(cd.netPeMinusCeOiChg) || 0,
-            maxPainStrike: Number(cd.maxPainStrike) || 0,
-            callWallStrike: Number(cd.callWallStrike) || 0,
-            putWallStrike: Number(cd.putWallStrike) || 0,
-            maxCeOi: Number(cd.maxCeOi) || 0,
-            maxPeOi: Number(cd.maxPeOi) || 0,
-            freshCallWriteStrikes: [],
-            freshPutWriteStrikes: [],
-          };
-          c15 = b15?.ok && !b15?.synthetic && Array.isArray(b15.candles) ? b15.candles : [];
-          c5 = b5?.ok && !b5?.synthetic && Array.isArray(b5.candles) ? b5.candles : [];
-        } catch {
-          skipped++;
-          continue;
-        }
-        const spot = ch.spot;
-        const sr = computeVerifiedMultiTfSr(spot, spec, { '5m': c5, '15m': c15 }, { callWall: ch.callWallStrike, putWall: ch.putWallStrike });
-        const dir = scoreMultiFactorDirection(ch, c15);
-        const gr = evaluateEntryGuardrails({
-          chain: ch,
-          direction: dir,
-          sr,
-          session: sess,
-          memory: account.guardrailMemory,
-          configuredSlPct: cfg.maxSlPct,
-          configuredTargetPct: cfg.targetPct,
-          configuredMaxHoldMin: cfg.maxHoldMin,
-          minConfidence: cfg.minConfidence,
-        });
-
-        const alreadyOpen = account.positions.some((p) => p.symbol === sym);
-        if (alreadyOpen || !gr.canEnter || !cfg.autoEntry || entered >= openSlots) {
-          skipped++;
-          addScanAudit({
-            symbol: sym,
-            spot,
-            pcr: ch.pcr,
-            expiry: ch.expiry.shortLabel,
-            dte: ch.expiry.dte,
-            directionNote: dir.directionNote,
-            action: gr.canEnter ? 'SKIP' : 'WAIT',
-            guardrailNote: alreadyOpen
-              ? 'Position already open on symbol'
-              : entered >= openSlots
-              ? `Max open positions (${cfg.maxOpen}) reached`
-              : !cfg.autoEntry
-              ? 'Auto-Entry disabled'
-              : gr.guardrailNote,
-            checklist: gr.checklist,
-            aiModel: 'deterministic-fast-path',
-          });
-          continue;
-        }
-
-        let aiModel = 'deterministic-clear';
-        let aiRationale = dir.directionNote;
-        if (cfg.useAiVerification && gr.suggestedLeg) {
-          try {
-            const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-            const resp = await fetch('/api/ai/trade-plan', {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                symbol: sym,
-                spot,
-                dayChgPct: ch.dayChgPct,
-                pcr: ch.pcr,
-                maxPain: ch.maxPainStrike,
-                expiry: ch.expiry.shortLabel,
-                dte: ch.expiry.dte,
-                bias: dir.bias,
-                score: dir.score,
-                confidence: dir.confidence,
-                rsi14: dir.rsi14,
-                ema9: dir.ema9,
-                ema21: dir.ema21,
-                oiFlow: dir.oiFlowLabel,
-                nearestS1: sr.nearestSupport?.level ?? null,
-                nearestR1: sr.nearestResistance?.level ?? null,
-                suggestedContract: gr.suggestedLeg.contractSymbol,
-                suggestedLtp: gr.suggestedLeg.ltp,
-                suggestedDelta: gr.suggestedLeg.delta,
-                slPct: gr.effectiveSlPct,
-                targetPct: gr.effectiveTargetPct,
-                synthetic: false,
-                quoteTs: ch.updatedAt,
-              }),
-            });
-            if (resp.ok) {
-              const data = await resp.json();
-              aiModel = data?.plan?.modelUsed || 'gemini';
-              if (data?.plan?.action === 'WAIT') {
-                skipped++;
-                addScanAudit({
-                  symbol: sym,
-                  spot,
-                  pcr: ch.pcr,
-                  expiry: ch.expiry.shortLabel,
-                  dte: ch.expiry.dte,
-                  directionNote: dir.directionNote,
-                  action: 'WAIT',
-                  guardrailNote: `AI vetoed entry (${aiModel}): ${data.plan.rationale?.[0] || 'weak conviction'}`,
-                  checklist: gr.checklist,
-                  aiModel,
-                });
-                continue;
-              }
-              aiRationale = data?.plan?.rationale?.[0] || dir.directionNote;
-            }
-          } catch {
-            // Proceed with deterministic guardrails if AI unreachable
-          }
-        }
-
-        const leg = gr.suggestedLeg!;
-        const freshEntry = await refreshContractLiveQuote({
+      for (const sym of symbols) {
+        if (entered >= slots || openSet.has(sym)) continue;
+        const plan = TD.signals?.evaluate?.(sym, '1D');
+        if (!plan || plan.confidence < cfg.minConfidencePct) continue;
+        if (plan.action !== 'BUY' && !(cfg.allowShorts && plan.action === 'SELL')) continue;
+        const px = getUnderlyingSpot(sym);
+        if (!px) continue;
+        const slFrac = Math.max(0.005, cfg.maxSlPct / 100);
+        const sl =
+          plan.action === 'BUY'
+            ? plan.stop && plan.stop < px
+              ? plan.stop
+              : px * (1 - slFrac)
+            : plan.stop && plan.stop > px
+            ? plan.stop
+            : px * (1 + slFrac);
+        const tg = plan.action === 'BUY' ? px * (1 + slFrac * cfg.rrRatio) : px * (1 - slFrac * cfg.rrRatio);
+        const riskAmt = metrics.equity * (cfg.riskPct / 100);
+        const qty = Math.max(
+          1,
+          Math.min(Math.floor(account.cash / px), Math.floor(riskAmt / Math.max(Math.abs(px - sl), px * 0.005)))
+        );
+        if (qty < 1) continue;
+        const res = placeOrder({
           symbol: sym,
-          expiry: ch.expiry.dateIso,
-          strike: leg.strike,
-          type: leg.type,
-          contractSymbol: leg.contractSymbol,
-        });
-        if (!freshEntry || !Number.isFinite(freshEntry.ltp) || freshEntry.ltp <= 0) {
-          skipped++;
-          addLog('warn', `Entry skipped for ${leg.contractSymbol}: uncached live quote unavailable.`);
-          continue;
-        }
-        const entryPx = freshEntry.ltp;
-        const entrySpotPx = freshEntry.spot || spot;
-        const lotSize = ch.spec.lotSize;
-        if (!rulesLoaded || !lotSize || lotSize <= 0) {
-          skipped++;
-          addLog('warn', `Entry skipped for ${leg.contractSymbol}: market rules / lot size unavailable.`);
-          continue;
-        }
-        const qty = lotSize * cfg.lotsPerTrade;
-        const sl = Number((entryPx * (1 - gr.effectiveSlPct / 100)).toFixed(2));
-        const tg = Number((entryPx * (1 + gr.effectiveTargetPct / 100)).toFixed(2));
-        const placed = placeOrder({
-          symbol: sym,
-          contractSymbol: leg.contractSymbol,
-          side: 'BUY',
+          side: plan.action,
           orderType: 'MARKET',
           qty,
-          lots: cfg.lotsPerTrade,
-          lotSize,
-          isOption: true,
-          optionType: leg.type,
-          strike: leg.strike,
-          expiryIso: ch.expiry.dateIso,
-          dteAtEntry: ch.expiry.dte,
-          price: entryPx,
-          entrySpot: entrySpotPx,
-          sl,
-          target: tg,
-          strategy: 'AI Algo-F&O',
-          maxHoldMin: gr.effectiveMaxHoldMin,
-          segment: spec.segment,
-          directionNote: dir.directionNote,
-          entryLogic: aiRationale,
-          checklist: gr.checklist,
-          synthetic: false,
-          quoteTs: Date.now(),
+          price: px,
+          sl: Number(sl.toFixed(2)),
+          target: Number(tg.toFixed(2)),
+          strategy: `Equity Algo (${cfg.equityStrategy})`,
+          segment: 'EQUITY',
         });
-
-        if (placed.ok) {
-          entered++;
-          addScanAudit({
-            symbol: sym,
-            spot,
-            pcr: ch.pcr,
-            expiry: ch.expiry.shortLabel,
-            dte: ch.expiry.dte,
-            directionNote: dir.directionNote,
-            action: 'ENTER',
-            entryLogic: `BUY ${leg.contractSymbol} @ ₹${formatOptPx(entryPx)} · SL ₹${formatOptPx(sl)} · TG ₹${formatOptPx(tg)}`,
-            guardrailNote: gr.guardrailNote,
-            checklist: gr.checklist,
-            aiModel,
-          });
-        } else {
-          skipped++;
-        }
+        if (res.ok) entered++;
       }
-
-      const summary = `F&O AI Scan (${watch.length} symbols): ${entered} entered · ${skipped} skipped/wait · ${pausedMarkets} market-closed.`;
-      setLastScanText(summary);
-      addLog('info', summary);
+      const msg = `Equity scan checked ${symbols.length} symbols — entered ${entered} trade(s).`;
+      setLastScanText(msg);
+      addLog('info', msg);
     } finally {
       setScanning(false);
     }
-  }, [account, liveSpotPrices, metrics.equity, getPositionQuote, getUnderlyingSpot, refreshContractLiveQuote, placeOrder, closePosition, addLog, addScanAudit]);
+  }, [account, metrics.equity, getUnderlyingSpot, placeOrder, addLog, runAlgoCycleNow]);
 
-  // Variable auto-run scan interval (1–240m)
-  useEffect(() => {
-    if (!account.algo.autoRun) return;
-    const ms = Math.max(1, Math.min(240, account.algo.scanIntervalMin)) * 60_000;
-    const timer = setInterval(() => {
-      runAlgoScan();
-    }, ms);
-    return () => clearInterval(timer);
-  }, [account.algo.autoRun, account.algo.scanIntervalMin, runAlgoScan]);
+  const isAlgoBusy = scanning || algoSchedulerState.running;
+
+  const countdownText = useMemo(() => {
+    const sec = algoSchedulerState.countdownSec;
+    if (sec === null || !Number.isFinite(sec) || sec < 0) return null;
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}m ${String(s).padStart(2, '0')}s`;
+  }, [algoSchedulerState.countdownSec]);
 
   const losingTrades = useMemo(() => account.trades.filter((t) => t.pnl < 0), [account.trades]);
 
   const toggleWatchSymbol = (sym: string) => {
-    const exists = account.algo.watchlist.includes(sym);
-    const next = exists ? account.algo.watchlist.filter((s) => s !== sym) : [...account.algo.watchlist, sym];
-    updateAlgo('watchlist', next);
+    const exists = account.algo.symbols.includes(sym);
+    const next = exists ? account.algo.symbols.filter((s) => s !== sym) : [...account.algo.symbols, sym];
+    updateAlgo('symbols', Array.from(new Set(next)));
+  };
+
+  const addCustomWatchSymbol = () => {
+    const raw = newWatchSym.trim().toUpperCase().replace(/\s+/g, '_');
+    if (!raw) return;
+    if (!account.algo.symbols.includes(raw)) {
+      updateAlgo('symbols', [...account.algo.symbols, raw]);
+    }
+    setNewWatchSym('');
   };
 
   return (
@@ -763,11 +403,15 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             onClick={() =>
               downloadCsv(
                 `tradedesk_trades_${new Date().toISOString().slice(0, 10)}.csv`,
-                ['Symbol', 'Contract', 'Side', 'Qty', 'Entry', 'Exit', 'GrossPnL', 'Charges', 'NetPnL', 'PnLPct', 'Strategy', 'Reason', 'DirectionNote', 'OpenedAt', 'ClosedAt'],
+                ['Symbol', 'Contract', 'Side', 'Lots', 'Qty', 'Entry', 'Exit', 'EntrySpot', 'ExitSpot', 'SL', 'Target', 'ExitTrigger', 'EntryDelta', 'EntryIV', 'ExitIV', 'EntryBid', 'EntryAsk', 'EntryTrend', 'NearestS1', 'DistS1Pct', 'NearestR1', 'DistR1Pct', 'GrossPnL', 'Charges', 'NetPnL', 'PnLPct', 'Strategy', 'OpenedAt', 'ClosedAt'],
                 account.trades.map((t) => [
-                  t.symbol, t.contractSymbol || '', t.side, t.qty, t.entryPrice.toFixed(2), t.exitPrice.toFixed(2),
+                  t.symbol, t.contractSymbol || '', t.side, t.lots ?? '', t.qty, t.entryPrice.toFixed(2), t.exitPrice.toFixed(2),
+                  t.entrySpot ?? '', t.exitSpot ?? '', t.sl ?? '', t.target ?? '', t.exitTrigger || t.reason,
+                  t.entryDelta ?? '', t.entryIv ?? '', t.exitIv ?? '', t.entryBid ?? '', t.entryAsk ?? '',
+                  t.entryTrend || '', t.entryNearestSupport ?? '', t.entryNearestSupportDistPct ?? '',
+                  t.entryNearestResistance ?? '', t.entryNearestResistanceDistPct ?? '',
                   (t.grossPnl ?? t.pnl).toFixed(2), (t.charges ?? 0).toFixed(2), t.pnl.toFixed(2), t.pnlPct.toFixed(2),
-                  t.strategy, t.reason, t.directionNote || '', t.openedAt, t.closedAt,
+                  t.strategy, t.openedAt, t.closedAt,
                 ])
               )
             }
@@ -777,17 +421,17 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           </button>
           <button
             type="button"
-            disabled={!account.scanAudits.length}
+            disabled={!account.cycleLogs?.length}
             onClick={() =>
               downloadCsv(
-                `tradedesk_scans_${new Date().toISOString().slice(0, 10)}.csv`,
-                ['Time', 'Symbol', 'Spot', 'PCR', 'Expiry', 'DTE', 'Action', 'DirectionNote', 'GuardrailNote', 'AIModel'],
-                account.scanAudits.map((a) => [a.ts, a.symbol, a.spot, a.pcr, a.expiry, a.dte, a.action, a.directionNote, a.guardrailNote, a.aiModel || ''])
+                `tradedesk_cycle_logs_${new Date().toISOString().slice(0, 10)}.csv`,
+                ['Time', 'Symbol', 'Spot', 'PCR', 'Expiry', 'DTE', 'Decision', 'Confidence', 'GuardrailReason', 'Model', 'TokenFree'],
+                (account.cycleLogs || []).map((c) => [c.time, c.symbol, c.spot, c.pcr, c.expiry, c.dte, c.decision, c.confidence, c.guardrailReason, c.model, c.tokenFree ? 'true' : 'false'])
               )
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5" /> Scan CSV
+            <Download className="w-3.5 h-3.5" /> Cycle CSV
           </button>
           <button
             type="button"
@@ -887,71 +531,79 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 </h2>
               </div>
             </div>
-            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
+              {countdownText && (
+                <span className="font-mono-num text-[11px] px-2 py-1 rounded bg-slate-100 dark:bg-[#0f1623] border border-slate-200 dark:border-[#23314c] text-emerald-600 dark:text-emerald-400">
+                  Next: {countdownText}
+                </span>
+              )}
               <button
                 type="button"
                 onClick={runAlgoScan}
-                disabled={scanning}
+                disabled={isAlgoBusy}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold disabled:opacity-50 cursor-pointer"
               >
                 <Activity className="w-3.5 h-3.5" />
-                {scanning ? 'Scanning…' : 'Run Scan Cycle'}
+                {isAlgoBusy ? 'Running…' : 'Run Cycle'}
               </button>
               <button
                 type="button"
-                onClick={() => updateAlgo('autoRun', !account.algo.autoRun)}
+                onClick={() => updateAlgo('enabled', !account.algo.enabled)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
-                  account.algo.autoRun
+                  account.algo.enabled
                     ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-700 dark:text-emerald-300'
                     : 'bg-slate-100 dark:bg-[#19253b] border-slate-300 dark:border-[#23314c] text-slate-700 dark:text-slate-200'
                 }`}
               >
-                {account.algo.autoRun ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                {account.algo.autoRun ? `Auto ON (${account.algo.scanIntervalMin}m)` : 'Auto OFF'}
+                {account.algo.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                {account.algo.enabled ? `Auto ON (${account.algo.intervalMinutes}m)` : 'Auto OFF'}
               </button>
             </div>
           </div>
 
           {openAlgo && (
             <div className="p-4 space-y-3">
-              {/* Mode switcher */}
-              <div className="flex items-center gap-2 text-xs">
-                <button
-                  type="button"
-                  onClick={() => updateAlgo('mode', 'fno_ai')}
-                  className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer ${account.algo.mode === 'fno_ai' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-slate-50 dark:bg-[#0f1623] border-slate-200 dark:border-[#23314c] text-slate-600 dark:text-slate-300'}`}
-                >
-                  F&amp;O / MCX AI Options
-                </button>
-                <button
-                  type="button"
-                  onClick={() => updateAlgo('mode', 'equity')}
-                  className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer ${account.algo.mode === 'equity' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-slate-50 dark:bg-[#0f1623] border-slate-200 dark:border-[#23314c] text-slate-600 dark:text-slate-300'}`}
-                >
-                  Equity / Spot Engine
-                </button>
+              {/* Mode switcher & cycle counter */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => updateAlgo('mode', 'fno_ai')}
+                    className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer ${account.algo.mode === 'fno_ai' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-slate-50 dark:bg-[#0f1623] border-slate-200 dark:border-[#23314c] text-slate-600 dark:text-slate-300'}`}
+                  >
+                    F&amp;O / MCX AI Options
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateAlgo('mode', 'equity')}
+                    className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer ${account.algo.mode === 'equity' ? 'bg-amber-500 text-slate-950 border-amber-500' : 'bg-slate-50 dark:bg-[#0f1623] border-slate-200 dark:border-[#23314c] text-slate-600 dark:text-slate-300'}`}
+                  >
+                    Equity / Spot Engine
+                  </button>
+                </div>
+                <span className="font-mono-num text-[10px] text-slate-500">
+                  Cycles run: {account.totalCyclesRun || 0}{account.lastCycleAt ? ` · Last: ${formatTime(account.lastCycleAt)}` : ''}
+                </span>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Scan Interval (m)</label>
-                  <div className="flex gap-1">
-                    <input
-                      type="number"
-                      min={1}
-                      max={240}
-                      value={account.algo.scanIntervalMin}
-                      onChange={(e) => updateAlgo('scanIntervalMin', Math.max(1, Math.min(240, Number(e.target.value) || 15)))}
-                      className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num"
-                    />
-                  </div>
-                  <div className="flex gap-1 mt-1">
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Interval (m)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={240}
+                    value={account.algo.intervalMinutes}
+                    onChange={(e) => updateAlgo('intervalMinutes', Math.max(1, Math.min(240, Number(e.target.value) || 30)))}
+                    className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num"
+                  />
+                  <div className="flex flex-wrap gap-1 mt-1">
                     {[5, 15, 30, 45, 60].map((m) => (
                       <button
                         key={m}
                         type="button"
-                        onClick={() => updateAlgo('scanIntervalMin', m)}
-                        className={`text-[10px] px-1.5 py-0.5 rounded cursor-pointer ${account.algo.scanIntervalMin === m ? 'bg-amber-500 text-slate-950 font-bold' : 'bg-slate-100 dark:bg-[#19253b] text-slate-500'}`}
+                        onClick={() => updateAlgo('intervalMinutes', m)}
+                        className={`text-[10px] px-1.5 py-0.5 rounded cursor-pointer ${account.algo.intervalMinutes === m ? 'bg-amber-500 text-slate-950 font-bold' : 'bg-slate-100 dark:bg-[#19253b] text-slate-500'}`}
                       >
                         {m}m
                       </button>
@@ -960,27 +612,27 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Lots / Trade</label>
-                  <input type="number" min={1} max={25} value={account.algo.lotsPerTrade} onChange={(e) => updateAlgo('lotsPerTrade', Math.max(1, Number(e.target.value) || 1))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <input type="number" min={1} max={25} value={account.algo.lotsPerTrade} onChange={(e) => updateAlgo('lotsPerTrade', Math.max(1, Math.min(25, Number(e.target.value) || 1)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max Open Pos.</label>
-                  <input type="number" min={1} max={15} value={account.algo.maxOpen} onChange={(e) => updateAlgo('maxOpen', Math.max(1, Number(e.target.value) || 4))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <input type="number" min={1} max={6} value={account.algo.maxOpenPositions} onChange={(e) => updateAlgo('maxOpenPositions', Math.max(1, Math.min(6, Number(e.target.value) || 2)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Min Confidence %</label>
-                  <input type="number" min={40} max={95} value={account.algo.minConfidence} onChange={(e) => updateAlgo('minConfidence', Number(e.target.value) || 65)} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <input type="number" min={50} max={90} value={account.algo.minConfidencePct} onChange={(e) => updateAlgo('minConfidencePct', Math.max(50, Math.min(90, Number(e.target.value) || 65)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max SL %</label>
-                  <input type="number" min={2} max={50} value={account.algo.maxSlPct} onChange={(e) => updateAlgo('maxSlPct', Number(e.target.value) || 18)} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max SL % (floor 8%)</label>
+                  <input type="number" min={6} max={25} value={account.algo.maxSlPct} onChange={(e) => updateAlgo('maxSlPct', Math.max(6, Math.min(25, Number(e.target.value) || 15)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Target %</label>
-                  <input type="number" min={5} max={150} value={account.algo.targetPct} onChange={(e) => updateAlgo('targetPct', Number(e.target.value) || 32)} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <input type="number" min={12} max={60} value={account.algo.targetPct} onChange={(e) => updateAlgo('targetPct', Math.max(12, Math.min(60, Number(e.target.value) || 28)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max Hold (min)</label>
-                  <input type="number" min={10} max={360} value={account.algo.maxHoldMin} onChange={(e) => updateAlgo('maxHoldMin', Number(e.target.value) || 90)} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                  <input type="number" min={15} max={360} value={account.algo.maxHoldMinutes} onChange={(e) => updateAlgo('maxHoldMinutes', Math.max(15, Math.min(360, Number(e.target.value) || 90)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
                 </div>
                 {account.algo.mode === 'equity' && (
                   <div>
@@ -995,57 +647,116 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 )}
               </div>
 
+              {/* Risk toggles */}
               <div className="flex flex-wrap gap-x-4 gap-y-2 text-xs text-slate-700 dark:text-slate-200">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={account.algo.autoEntry} onChange={(e) => updateAlgo('autoEntry', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Auto-Entry
+                  <input type="checkbox" checked={account.algo.allowAutoEntry} onChange={(e) => updateAlgo('allowAutoEntry', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Auto-Entry
                 </label>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={account.algo.autoExit} onChange={(e) => updateAlgo('autoExit', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Auto-Exit (12m grace)
+                  <input type="checkbox" checked={account.algo.allowAutoExit} onChange={(e) => updateAlgo('allowAutoExit', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Auto-Exit (12m grace)
                 </label>
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={account.algo.autoRollLowDte} onChange={(e) => updateAlgo('autoRollLowDte', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Auto-Roll &lt;2 DTE
-                </label>
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input type="checkbox" checked={account.algo.useAiVerification} onChange={(e) => updateAlgo('useAiVerification', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> AI Verification (Fast-Path)
+                  <input type="checkbox" checked={account.algo.rollExpiryUnder2Dte} onChange={(e) => updateAlgo('rollExpiryUnder2Dte', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Roll Expiry &lt;2 DTE
                 </label>
               </div>
 
-              {/* Collapsible 14-symbol Watchlist Selector */}
+              {/* Alert settings */}
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-200/70 dark:border-[#23314c]/70 text-xs">
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-1">Chime Preset</label>
+                  <select
+                    value={account.algo.chimePreset}
+                    onChange={(e) => updateAlgo('chimePreset', e.target.value as SoundPreset)}
+                    className="w-full h-7 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] text-[11px]"
+                  >
+                    {(['classic', 'bell', 'pulse', 'radar', 'chime', 'off'] as SoundPreset[]).map((p) => (
+                      <option key={p} value={p}>{p}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-slate-500 mb-1">Volume ({Math.round(account.algo.chimeVolume * 100)}%)</label>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1}
+                    step={0.05}
+                    value={account.algo.chimeVolume}
+                    onChange={(e) => updateAlgo('chimeVolume', Number(e.target.value))}
+                    className="w-full accent-amber-500 mt-1"
+                  />
+                </div>
+                <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer pt-3">
+                  <input type="checkbox" checked={account.algo.notifyOnEntry} onChange={(e) => updateAlgo('notifyOnEntry', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Notify Entry
+                </label>
+                <div className="flex flex-col gap-1 pt-1">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                    <input type="checkbox" checked={account.algo.notifyOnExit} onChange={(e) => updateAlgo('notifyOnExit', e.target.checked)} className="w-3.5 h-3.5 accent-amber-500" /> Notify Exit
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={account.algo.browserNotifyAlgo}
+                      onChange={async (e) => {
+                        if (e.target.checked) await requestDesktopNotificationPermission();
+                        updateAlgo('browserNotifyAlgo', e.target.checked);
+                      }}
+                      className="w-3.5 h-3.5 accent-amber-500"
+                    /> Browser Alerts
+                  </label>
+                </div>
+              </div>
+
+              {/* Watchlist Editor */}
               {account.algo.mode === 'fno_ai' && (
                 <div className="border border-slate-200 dark:border-[#23314c] rounded-lg bg-slate-50 dark:bg-[#0f1623] overflow-hidden">
                   <div onClick={() => setOpenWatch((v) => !v)} className="flex items-center justify-between px-3 py-2 cursor-pointer select-none">
                     <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5">
                       <ChevronDown className={`w-3.5 h-3.5 transition-transform ${openWatch ? '' : '-rotate-90'}`} />
-                      Algo Watchlist ({account.algo.watchlist.length}/14 selected)
+                      Algo Watchlist ({account.algo.symbols.length} selected)
                     </span>
                     <div className="flex gap-2 text-[10px]" onClick={(e) => e.stopPropagation()}>
-                      <button type="button" onClick={() => updateAlgo('watchlist', FNO_SYMBOLS.map((s) => s.id))} className="text-amber-600 dark:text-amber-400 cursor-pointer">All 14</button>
-                      <button type="button" onClick={() => updateAlgo('watchlist', ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'])} className="text-slate-500 cursor-pointer">Indices</button>
+                      <button type="button" onClick={() => updateAlgo('symbols', FNO_SYMBOLS.map((s) => s.id))} className="text-amber-600 dark:text-amber-400 cursor-pointer">All {FNO_SYMBOLS.length}</button>
+                      <button type="button" onClick={() => updateAlgo('symbols', ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'SENSEX'])} className="text-slate-500 cursor-pointer">Indices</button>
+                      <button type="button" onClick={() => updateAlgo('symbols', [])} className="text-rose-500 cursor-pointer">Clear</button>
                     </div>
                   </div>
                   {openWatch && (
-                    <div className="px-3 pb-2.5 flex flex-wrap gap-1.5 border-t border-slate-200 dark:border-[#23314c] pt-2">
-                      {FNO_SYMBOLS.map((s) => {
-                        const on = account.algo.watchlist.includes(s.id);
-                        return (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => toggleWatchSymbol(s.id)}
-                            className={`px-2 py-1 rounded border text-[11px] font-mono-num cursor-pointer ${on ? 'bg-amber-500/20 border-amber-500/60 text-amber-800 dark:text-amber-200 font-semibold' : 'bg-white dark:bg-[#131c2e] border-slate-200 dark:border-[#23314c] text-slate-500'}`}
-                          >
-                            {s.id}
-                          </button>
-                        );
-                      })}
+                    <div className="px-3 pb-2.5 space-y-2 border-t border-slate-200 dark:border-[#23314c] pt-2">
+                      <div className="flex flex-wrap gap-1.5">
+                        {Array.from(new Set([...FNO_SYMBOLS.map((s) => s.id), ...account.algo.symbols])).map((symId) => {
+                          const on = account.algo.symbols.includes(symId);
+                          return (
+                            <button
+                              key={symId}
+                              type="button"
+                              onClick={() => toggleWatchSymbol(symId)}
+                              className={`px-2 py-1 rounded border text-[11px] font-mono-num cursor-pointer ${on ? 'bg-amber-500/20 border-amber-500/60 text-amber-800 dark:text-amber-200 font-semibold' : 'bg-white dark:bg-[#131c2e] border-slate-200 dark:border-[#23314c] text-slate-500'}`}
+                            >
+                              {symId}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={newWatchSym}
+                          onChange={(e) => setNewWatchSym(e.target.value)}
+                          onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomWatchSymbol(); } }}
+                          placeholder="Add symbol (e.g. MCX_GOLDM)"
+                          className="flex-1 h-7 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#131c2e] text-[11px] font-mono-num"
+                        />
+                        <button type="button" onClick={addCustomWatchSymbol} className="px-2.5 h-7 rounded bg-amber-500 text-slate-950 text-[11px] font-bold cursor-pointer">Add</button>
+                      </div>
                     </div>
                   )}
                 </div>
               )}
 
-              {lastScanText && (
+              {(algoSchedulerState.lastStatusText || lastScanText) && (
                 <div className="text-[11px] font-mono-num px-3 py-2 rounded-lg bg-slate-100 dark:bg-[#0f1623] border border-slate-200 dark:border-[#23314c] text-amber-700 dark:text-amber-300">
-                  {lastScanText}
+                  {account.algo.mode === 'fno_ai' ? algoSchedulerState.lastStatusText : lastScanText}
                 </div>
               )}
             </div>
@@ -1335,54 +1046,59 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         </section>
       )}
 
-      {/* Full Audit Trail & Transparent Decision Cards */}
+      {/* Algo Cycle Log (latest 500) */}
       <section className="bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] rounded-xl overflow-hidden">
         <div onClick={() => setOpenAudits((v) => !v)} className="flex items-center justify-between px-4 py-3 cursor-pointer select-none">
           <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-50">
             <ChevronDown className={`w-4 h-4 text-amber-500 transition-transform ${openAudits ? '' : '-rotate-90 text-slate-400'}`} />
-            Scan Cycle Audit Trail ({account.scanAudits.length})
+            Algo Cycle Log ({(account.cycleLogs || []).length}/500)
             <span title="Risk exits (Time-Stop, SL, Target, EOD) protect capital and do not define script direction." className="text-slate-400 cursor-help">
               <HelpCircle className="w-3.5 h-3.5" />
             </span>
           </div>
-          {account.scanAudits.length > 0 && (
-            <button type="button" onClick={(e) => { e.stopPropagation(); clearScanAudits(); }} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
+          {(account.cycleLogs || []).length > 0 && (
+            <button type="button" onClick={(e) => { e.stopPropagation(); clearCycleLogs(); }} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
               Clear
             </button>
           )}
         </div>
         {openAudits && (
-          <div className="border-t border-slate-200 dark:border-[#23314c] p-3 space-y-2 max-h-[380px] overflow-y-auto">
-            {account.scanAudits.length === 0 ? (
-              <div className="text-xs text-slate-500 text-center py-4">Run a scan cycle to inspect transparent PASS/WARN/FAIL decision cards.</div>
+          <div className="border-t border-slate-200 dark:border-[#23314c] overflow-x-auto max-h-[380px]">
+            {(account.cycleLogs || []).length === 0 ? (
+              <div className="text-xs text-slate-500 text-center py-4">Run a cycle to inspect autonomous decisions, token-free fast-paths, and guardrails.</div>
             ) : (
-              account.scanAudits.slice(0, 30).map((a) => (
-                <div key={a.id} className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] p-3 space-y-1.5 text-[11px]">
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono-num">
-                    <span>
-                      <strong>{a.symbol}</strong> · Spot ₹{formatOptPx(a.spot)} · PCR {a.pcr.toFixed(2)} · {a.expiry} ({a.dte}d)
-                    </span>
-                    <span className={a.action === 'ENTER' ? 'text-emerald-600 dark:text-emerald-400 font-bold' : a.action === 'WAIT' || a.action === 'SKIP' ? 'text-amber-600 dark:text-amber-400 font-semibold' : 'text-slate-500'}>
-                      {a.action} · {formatTime(a.ts)}
-                    </span>
-                  </div>
-                  <div className="text-slate-700 dark:text-slate-300" title="Risk exits (Time-Stop, SL, Target, EOD) protect capital and do not define script direction.">
-                    <strong>Direction:</strong> {a.directionNote}
-                  </div>
-                  <div className="text-slate-600 dark:text-slate-400">{a.guardrailNote}{a.aiModel ? ` · [${a.aiModel}]` : ''}</div>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {a.checklist.map((c, idx) => (
-                      <span
-                        key={idx}
-                        title={c.detail}
-                        className={`text-[10px] font-mono-num ${c.status === 'PASS' ? 'text-emerald-600 dark:text-emerald-400' : c.status === 'WARN' ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}
-                      >
-                        [{c.status}] {c.rule}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))
+              <table className="w-full text-[11px] font-mono-num border-collapse min-w-[680px]">
+                <thead>
+                  <tr className="bg-slate-100 dark:bg-[#19253b] text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-[#23314c] sticky top-0">
+                    <th className="px-2.5 py-1.5 text-left">Time</th>
+                    <th className="px-2.5 py-1.5 text-left">Symbol</th>
+                    <th className="px-2.5 py-1.5 text-right">Spot</th>
+                    <th className="px-2.5 py-1.5 text-right">PCR</th>
+                    <th className="px-2.5 py-1.5 text-left">Exp (DTE)</th>
+                    <th className="px-2.5 py-1.5 text-left">Decision</th>
+                    <th className="px-2.5 py-1.5 text-right">Conf</th>
+                    <th className="px-2.5 py-1.5 text-left">Guardrail / Model</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
+                  {(account.cycleLogs || []).slice(0, 100).map((c) => (
+                    <tr key={c.id}>
+                      <td className="px-2.5 py-1.5 text-slate-500 whitespace-nowrap">{formatTime(c.time)}</td>
+                      <td className="px-2.5 py-1.5 font-semibold">{c.symbol}</td>
+                      <td className="px-2.5 py-1.5 text-right">{c.spot > 0 ? `₹${formatOptPx(c.spot)}` : '–'}</td>
+                      <td className="px-2.5 py-1.5 text-right">{c.pcr > 0 ? c.pcr.toFixed(2) : '–'}</td>
+                      <td className="px-2.5 py-1.5 whitespace-nowrap">{c.expiry} ({c.dte}d)</td>
+                      <td className={`px-2.5 py-1.5 font-bold whitespace-nowrap ${c.decision.startsWith('ENTER') ? 'text-emerald-600 dark:text-emerald-400' : c.decision === 'EXIT_POSITION' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                        {c.decision}
+                      </td>
+                      <td className="px-2.5 py-1.5 text-right">{c.confidence}%</td>
+                      <td className="px-2.5 py-1.5 font-sans text-slate-600 dark:text-slate-300 max-w-[320px] truncate" title={`${c.guardrailReason} [${c.model}]`}>
+                        {c.guardrailReason} <span className="font-mono-num text-[10px] text-slate-400">[{c.tokenFree ? '0-tok' : c.model}]</span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             )}
           </div>
         )}
@@ -1403,23 +1119,32 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               {account.trades.length === 0 ? (
                 <div className="p-4 text-xs text-slate-500 text-center">No closed trades yet.</div>
               ) : (
-                <table className="w-full text-[11px] font-mono-num border-collapse">
+                <table className="w-full text-[11px] font-mono-num border-collapse min-w-[600px]">
                   <thead>
                     <tr className="bg-slate-100 dark:bg-[#19253b] text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-[#23314c] sticky top-0">
-                      <th className="px-2.5 py-1.5 text-left">Instrument</th>
-                      <th className="px-2.5 py-1.5 text-right">Entry→Exit</th>
-                      <th className="px-2.5 py-1.5 text-right">Charges</th>
+                      <th className="px-2.5 py-1.5 text-left">Instrument / Trigger</th>
+                      <th className="px-2.5 py-1.5 text-right">Prem E→X</th>
+                      <th className="px-2.5 py-1.5 text-right">Δ / IV E→X</th>
+                      <th className="px-2.5 py-1.5 text-right">Chg</th>
                       <th className="px-2.5 py-1.5 text-right">Net P&amp;L</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
-                    {account.trades.slice(0, 60).map((t) => (
+                    {account.trades.slice(0, 80).map((t) => (
                       <tr key={t.id}>
                         <td className="px-2.5 py-1.5">
                           <div className="font-semibold text-slate-900 dark:text-slate-100">{t.contractSymbol || t.symbol}</div>
-                          <div className="text-[10px] font-sans text-slate-500">{t.reason} · {formatTime(t.closedAt)}</div>
+                          <div className="text-[10px] font-sans text-slate-500">
+                            {t.exitTrigger || t.reason} · {formatTime(t.closedAt)}
+                            {t.entryTrend ? ` · ${t.entryTrend}` : ''}
+                          </div>
                         </td>
                         <td className="px-2.5 py-1.5 text-right">{formatOptPx(t.entryPrice)} → {formatOptPx(t.exitPrice)}</td>
+                        <td className="px-2.5 py-1.5 text-right text-slate-500">
+                          {t.entryDelta != null ? `Δ${t.entryDelta.toFixed(2)}` : '–'}
+                          {' · '}
+                          {t.entryIv != null ? `${t.entryIv.toFixed(1)}%` : '–'}→{t.exitIv != null ? `${t.exitIv.toFixed(1)}%` : '–'}
+                        </td>
                         <td className="px-2.5 py-1.5 text-right text-slate-500">₹{(t.charges ?? 0).toFixed(0)}</td>
                         <td className={`px-2.5 py-1.5 text-right font-bold ${t.pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
                           {formatCompactINR(t.pnl, true)}

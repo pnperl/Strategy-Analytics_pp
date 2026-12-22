@@ -1,8 +1,10 @@
+import { getMarketSession } from '../src/lib/fnoCore';
 import { getStorageAdapter, getStorageStatus } from './storage';
 
 // Server-side bracket safety net scoped per authenticated user: checks open paper
-// positions against live server LTP quotes so SL/Target/time-stop triggers fire
-// without leaking positions across users.
+// positions against FRESH server LTP quotes (never relying on cached option ticks)
+// every 7s so SL/Target/time-stop (P&L <= +5%)/EOD square-off fire independently of scan interval.
+// Enforces idempotent closes so client and server never close a position twice.
 // Persists via the single storage adapter (file default or DATABASE_URL).
 
 export interface TrackedPosition {
@@ -16,6 +18,9 @@ export interface TrackedPosition {
   target: number | null;
   openedAt: string;
   isOption?: boolean;
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  expiryIso?: string;
   underlyingSymbol?: string;
   underlyingEntrySpot?: number;
   maxHoldMin?: number;
@@ -49,6 +54,7 @@ export interface BracketReconciliationReport {
 interface UserSafetyBucket {
   trackedPositions: TrackedPosition[];
   pendingTriggers: SafetyTriggerEvent[];
+  closedPositionIds: string[]; // bounded idempotency ledger
   stalePositionIds: string[];
   missingBracketIds: string[];
   updatedAt: string;
@@ -61,8 +67,11 @@ interface PersistedBracketsSnapshot {
 
 const BRACKETS_STORAGE_KEY = 'paper_brackets';
 const QUOTE_MAX_AGE_MS = 60_000;
+const TIME_STOP_MAX_PNL_PCT = 5; // Override #7: time-stop ONLY if unrealized P&L <= +5%
 const MAX_USERS = 500;
 const MAX_POSITIONS_PER_USER = 100;
+const MAX_CLOSED_IDS = 300;
+const SAFETY_POLL_MS = 7_000; // within 5–10s per override #7
 
 const userBuckets = new Map<string, UserSafetyBucket>();
 const savedBracketsSnapshot = new Map<string, Map<string, RestoredBracket>>();
@@ -98,6 +107,7 @@ function getOrCreateBucket(userId: string): UserSafetyBucket {
     bucket = {
       trackedPositions: [],
       pendingTriggers: [],
+      closedPositionIds: [],
       stalePositionIds: [],
       missingBracketIds: [],
       updatedAt: new Date().toISOString(),
@@ -105,6 +115,15 @@ function getOrCreateBucket(userId: string): UserSafetyBucket {
     userBuckets.set(id, bucket);
   }
   return bucket;
+}
+
+function recordClosedId(bucket: UserSafetyBucket, positionId: string): void {
+  if (!bucket.closedPositionIds.includes(positionId)) {
+    bucket.closedPositionIds.push(positionId);
+    if (bucket.closedPositionIds.length > MAX_CLOSED_IDS) {
+      bucket.closedPositionIds = bucket.closedPositionIds.slice(-MAX_CLOSED_IDS);
+    }
+  }
 }
 
 async function saveSnapshot(): Promise<void> {
@@ -136,6 +155,7 @@ export async function initBracketSafetyStorage(): Promise<void> {
         userBuckets.set(safeId, {
           trackedPositions: positions,
           pendingTriggers: Array.isArray(b.pendingTriggers) ? b.pendingTriggers : [],
+          closedPositionIds: Array.isArray(b.closedPositionIds) ? b.closedPositionIds.slice(-MAX_CLOSED_IDS) : [],
           stalePositionIds: Array.isArray(b.stalePositionIds) ? b.stalePositionIds : [],
           missingBracketIds: Array.isArray(b.missingBracketIds) ? b.missingBracketIds : [],
           updatedAt: typeof b.updatedAt === 'string' ? b.updatedAt : new Date().toISOString(),
@@ -196,7 +216,8 @@ export function reconcilePositionsWithSavedBrackets(
 
 export async function syncTrackedPositions(
   userId: string,
-  positions: TrackedPosition[]
+  positions: TrackedPosition[],
+  closedAckIds?: string[]
 ): Promise<{
   ok: true;
   userId: string;
@@ -211,8 +232,18 @@ export async function syncTrackedPositions(
   storageWarning: string | null;
 }> {
   const safeId = sanitizeUserId(userId);
-  const incoming = Array.isArray(positions) ? positions.slice(0, MAX_POSITIONS_PER_USER) : [];
   const bucket = getOrCreateBucket(safeId);
+
+  if (Array.isArray(closedAckIds)) {
+    for (const cid of closedAckIds) {
+      if (typeof cid === 'string' && cid) recordClosedId(bucket, cid);
+    }
+  }
+
+  const closedSet = new Set(bucket.closedPositionIds);
+  const incoming = (Array.isArray(positions) ? positions.slice(0, MAX_POSITIONS_PER_USER) : []).filter(
+    (p) => p && typeof p.id === 'string' && !closedSet.has(p.id)
+  );
 
   let reconciliation: BracketReconciliationReport | null = null;
   if (!reconciledUsers.has(safeId)) {
@@ -220,7 +251,6 @@ export async function syncTrackedPositions(
     reconciliation = reconcilePositionsWithSavedBrackets(safeId, incoming);
     bucket.missingBracketIds = reconciliation.missingBracketIds;
   } else {
-    // Keep missingBracketIds only for still-open positions that still have no bracket
     const activeById = new Map(incoming.map((p) => [p.id, p]));
     bucket.missingBracketIds = bucket.missingBracketIds.filter((id) => {
       const p = activeById.get(id);
@@ -228,7 +258,6 @@ export async function syncTrackedPositions(
     });
   }
 
-  // Restore saved bracket values if client sent an empty bracket on first post-restart sync
   const restoredById = new Map((reconciliation?.restored || []).map((r) => [r.positionId, r]));
   bucket.trackedPositions = incoming.map((p) => {
     const r = restoredById.get(p.id);
@@ -240,8 +269,16 @@ export async function syncTrackedPositions(
 
   bucket.updatedAt = new Date().toISOString();
   const activeIds = new Set(bucket.trackedPositions.map((p) => p.id));
-  const delivered = bucket.pendingTriggers.filter((t) => activeIds.has(t.positionId));
-  bucket.pendingTriggers = bucket.pendingTriggers.filter((t) => !activeIds.has(t.positionId));
+  const delivered = bucket.pendingTriggers.filter(
+    (t) => activeIds.has(t.positionId) && !closedSet.has(t.positionId)
+  );
+  // Idempotency: mark delivered trigger IDs as closed so they can never fire or deliver twice
+  for (const d of delivered) {
+    recordClosedId(bucket, d.positionId);
+  }
+  bucket.pendingTriggers = bucket.pendingTriggers.filter(
+    (t) => !activeIds.has(t.positionId) && !closedSet.has(t.positionId)
+  );
   bucket.stalePositionIds = bucket.stalePositionIds.filter((id) => activeIds.has(id));
   await saveSnapshot();
 
@@ -309,97 +346,152 @@ export interface FreshQuoteLookup {
   ts: number; // epoch ms when quote was fetched
 }
 
-export function startBracketSafetyLoop(
-  getQuote: (symbol: string) => FreshQuoteLookup | null
-): void {
-  setInterval(() => {
-    totalChecks++;
-    const now = Date.now();
-    lastCheckAt = new Date(now).toISOString();
-    if (userBuckets.size === 0) return;
+function getUnrealizedPnlPct(pos: TrackedPosition, ltp: number): number {
+  if (!pos.entryPrice || pos.entryPrice <= 0) return 0;
+  return pos.side === 'BUY'
+    ? ((ltp - pos.entryPrice) / pos.entryPrice) * 100
+    : ((pos.entryPrice - ltp) / pos.entryPrice) * 100;
+}
 
-    let changed = false;
+/**
+ * Pure single-pass bracket evaluator used by both the live 7s loop and deterministic unit tests.
+ */
+export async function evaluateBracketTriggersOnce(params: {
+  getQuote: (symbol: string) => FreshQuoteLookup | null;
+  fetchFreshOptionQuote?: (pos: TrackedPosition) => Promise<FreshQuoteLookup | null>;
+  nowMs?: number;
+  isEodOverride?: boolean;
+}): Promise<{ triggered: SafetyTriggerEvent[]; staleCount: number }> {
+  const now = params.nowMs ?? Date.now();
+  totalChecks++;
+  lastCheckAt = new Date(now).toISOString();
+  const emitted: SafetyTriggerEvent[] = [];
+  let staleCount = 0;
 
-    for (const bucket of userBuckets.values()) {
-      if (!bucket.trackedPositions.length) {
-        if (bucket.stalePositionIds.length > 0) {
-          bucket.stalePositionIds = [];
-          changed = true;
+  if (userBuckets.size === 0) return { triggered: emitted, staleCount };
+
+  let changed = false;
+
+  for (const bucket of userBuckets.values()) {
+    if (!bucket.trackedPositions.length) {
+      if (bucket.stalePositionIds.length > 0) {
+        bucket.stalePositionIds = [];
+        changed = true;
+      }
+      continue;
+    }
+
+    const alreadyTriggered = new Set([
+      ...bucket.pendingTriggers.map((t) => t.positionId),
+      ...bucket.closedPositionIds,
+    ]);
+    const nextStale: string[] = [];
+
+    for (const pos of bucket.trackedPositions) {
+      if (alreadyTriggered.has(pos.id)) continue;
+
+      let q: FreshQuoteLookup | null = null;
+      if (pos.isOption && params.fetchFreshOptionQuote) {
+        try {
+          q = await params.fetchFreshOptionQuote(pos);
+        } catch {
+          q = null;
         }
+      } else {
+        const lookupKey = pos.isOption && pos.contractSymbol ? pos.contractSymbol : pos.symbol;
+        q = params.getQuote(lookupKey);
+      }
+
+      const isFresh =
+        q !== null &&
+        Number.isFinite(q.ltp) &&
+        q.ltp > 0 &&
+        Number.isFinite(q.ts) &&
+        now - q.ts <= QUOTE_MAX_AGE_MS;
+
+      if (!q || !isFresh) {
+        nextStale.push(pos.id);
+        staleCount++;
         continue;
       }
 
-      const alreadyTriggered = new Set(bucket.pendingTriggers.map((t) => t.positionId));
-      const nextStale: string[] = [];
+      const ltp = q.ltp;
+      const pnlPct = getUnrealizedPnlPct(pos, ltp);
+      const marketGroup: 'INDEX' | 'MCX' = String(pos.symbol || '').toUpperCase().startsWith('MCX_')
+        ? 'MCX'
+        : 'INDEX';
+      const isEod =
+        params.isEodOverride !== undefined
+          ? params.isEodOverride
+          : Boolean(pos.isOption && getMarketSession(marketGroup, new Date(now)).isEodSquareOff);
 
-      for (const pos of bucket.trackedPositions) {
-        if (alreadyTriggered.has(pos.id)) continue;
+      let reason: string | null = null;
+      if (pos.side === 'BUY') {
+        if (pos.sl !== null && ltp <= pos.sl) reason = 'Stop-Loss Hit';
+        else if (pos.target !== null && ltp >= pos.target) reason = 'Target Hit';
+      } else {
+        if (pos.sl !== null && ltp >= pos.sl) reason = 'Stop-Loss Hit';
+        else if (pos.target !== null && ltp <= pos.target) reason = 'Target Hit';
+      }
 
-        const lookupKey = pos.isOption && pos.contractSymbol ? pos.contractSymbol : pos.symbol;
-        const q = getQuote(lookupKey);
-        const isFresh =
-          q !== null &&
-          Number.isFinite(q.ltp) &&
-          q.ltp > 0 &&
-          Number.isFinite(q.ts) &&
-          now - q.ts <= QUOTE_MAX_AGE_MS;
+      if (!reason && isEod) {
+        reason = 'EOD Square-Off';
+      }
 
-        if (!isFresh) {
-          nextStale.push(pos.id);
-          continue;
-        }
-
-        const ltp = q.ltp;
-
-        if (pos.maxHoldMin && pos.maxHoldMin > 0) {
-          const holdMin = (now - new Date(pos.openedAt).getTime()) / 60_000;
-          if (holdMin >= pos.maxHoldMin) {
-            bucket.pendingTriggers.push({
-              positionId: pos.id,
-              symbol: pos.symbol,
-              contractSymbol: pos.contractSymbol,
-              exitPrice: ltp,
-              reason: `Server Time-Stop (${Math.round(holdMin)}m ≥ ${pos.maxHoldMin}m)`,
-              triggeredAt: new Date(now).toISOString(),
-            });
-            changed = true;
-            continue;
-          }
-        }
-
-        let reason: string | null = null;
-        if (pos.side === 'BUY') {
-          if (pos.sl !== null && ltp <= pos.sl) reason = 'Server Stop-Loss hit';
-          else if (pos.target !== null && ltp >= pos.target) reason = 'Server Target hit';
-        } else {
-          if (pos.sl !== null && ltp >= pos.sl) reason = 'Server Stop-Loss hit';
-          else if (pos.target !== null && ltp <= pos.target) reason = 'Server Target hit';
-        }
-
-        if (reason) {
-          bucket.pendingTriggers.push({
-            positionId: pos.id,
-            symbol: pos.symbol,
-            contractSymbol: pos.contractSymbol,
-            exitPrice: ltp,
-            reason,
-            triggeredAt: new Date(now).toISOString(),
-          });
-          changed = true;
+      if (!reason && pos.maxHoldMin && pos.maxHoldMin > 0) {
+        const holdMin = (now - new Date(pos.openedAt).getTime()) / 60_000;
+        // Override #7 / spec: Time-Stop triggers ONLY when P&L <= +5%
+        if (holdMin >= pos.maxHoldMin && pnlPct <= TIME_STOP_MAX_PNL_PCT) {
+          reason = 'Algo Time-Stop';
         }
       }
 
-      if (
-        nextStale.length !== bucket.stalePositionIds.length ||
-        nextStale.some((id, i) => bucket.stalePositionIds[i] !== id)
-      ) {
-        bucket.stalePositionIds = nextStale;
+      if (reason) {
+        const ev: SafetyTriggerEvent = {
+          positionId: pos.id,
+          symbol: pos.symbol,
+          contractSymbol: pos.contractSymbol,
+          exitPrice: ltp,
+          reason,
+          triggeredAt: new Date(now).toISOString(),
+        };
+        bucket.pendingTriggers.push(ev);
+        alreadyTriggered.add(pos.id);
+        emitted.push(ev);
         changed = true;
       }
     }
 
-    if (changed) {
-      void saveSnapshot();
+    if (
+      nextStale.length !== bucket.stalePositionIds.length ||
+      nextStale.some((id, i) => bucket.stalePositionIds[i] !== id)
+    ) {
+      bucket.stalePositionIds = nextStale;
+      changed = true;
     }
-  }, 5_000).unref();
+  }
+
+  if (changed) {
+    await saveSnapshot();
+  }
+
+  return { triggered: emitted, staleCount };
 }
+
+let pollInFlight = false;
+
+export function startBracketSafetyLoop(
+  getQuote: (symbol: string) => FreshQuoteLookup | null,
+  fetchFreshOptionQuote?: (pos: TrackedPosition) => Promise<FreshQuoteLookup | null>
+): void {
+  setInterval(() => {
+    if (pollInFlight) return;
+    pollInFlight = true;
+    evaluateBracketTriggersOnce({ getQuote, fetchFreshOptionQuote })
+      .catch(() => {})
+      .finally(() => {
+        pollInFlight = false;
+      });
+  }, SAFETY_POLL_MS).unref();
+}
+

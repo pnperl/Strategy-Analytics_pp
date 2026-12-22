@@ -329,12 +329,13 @@ export const QUOTE_MAX_AGE_MS = 60_000;
 
 export function isQuoteFresh(
   ts: number | string | null | undefined,
-  maxAgeMs = QUOTE_MAX_AGE_MS
+  maxAgeMs = QUOTE_MAX_AGE_MS,
+  nowMs = Date.now()
 ): boolean {
   if (ts == null) return false;
   const ms = typeof ts === 'number' ? ts : Date.parse(ts);
   if (!Number.isFinite(ms)) return false;
-  return Date.now() - ms <= maxAgeMs;
+  return nowMs - ms <= maxAgeMs;
 }
 
 export function getFnoSpec(id: string): FnoSymbolSpec {
@@ -461,15 +462,110 @@ export function getIstParts(now = new Date()): {
   };
 }
 
+export function stripMcxPrefix(symbol: string): string {
+  return String(symbol || '').trim().toUpperCase().replace(/^MCX_/, '');
+}
+
+export function isGoldOrSilverSymbol(symbol: string): boolean {
+  const base = stripMcxPrefix(symbol);
+  return base.startsWith('GOLD') || base.startsWith('SILVER');
+}
+
+export interface AlgoSegmentThresholds {
+  segmentKey: 'MCX_ENERGY' | 'MCX_OTHER' | 'INDEX';
+  emaMin: number;
+  chg3hMin: number;
+  dayMin: number;
+  strong3h: number;
+  emaFlatTol: number;
+  minSrBufferPct: number;
+  minCrossFlipBreakoutPct: number;
+  sidewaysEmaTol: number;
+  pcrWeight: number;
+}
+
+export function getAlgoSegmentThresholds(symbol: string): AlgoSegmentThresholds {
+  const base = stripMcxPrefix(symbol);
+  if (
+    base.startsWith('CRUDEOIL') ||
+    base.startsWith('NATURALGAS') ||
+    base === 'NATGASMINI'
+  ) {
+    return {
+      segmentKey: 'MCX_ENERGY',
+      emaMin: 0.25,
+      chg3hMin: 0.45,
+      dayMin: 1.15,
+      strong3h: 1.0,
+      emaFlatTol: 0.08,
+      minSrBufferPct: 0.7,
+      minCrossFlipBreakoutPct: 0.6,
+      sidewaysEmaTol: 0.08,
+      pcrWeight: 12,
+    };
+  }
+  if (
+    base.startsWith('GOLD') ||
+    base.startsWith('SILVER') ||
+    base === 'COPPER' ||
+    base === 'ZINC'
+  ) {
+    return {
+      segmentKey: 'MCX_OTHER',
+      emaMin: 0.18,
+      chg3hMin: 0.3,
+      dayMin: 0.85,
+      strong3h: 0.75,
+      emaFlatTol: 0.05,
+      minSrBufferPct: 0.5,
+      minCrossFlipBreakoutPct: 0.45,
+      sidewaysEmaTol: 0.05,
+      pcrWeight: 12,
+    };
+  }
+  return {
+    segmentKey: 'INDEX',
+    emaMin: 0.12,
+    chg3hMin: 0.18,
+    dayMin: 0.65,
+    strong3h: 0.55,
+    emaFlatTol: 0.05,
+    minSrBufferPct: 0.4,
+    minCrossFlipBreakoutPct: 0.35,
+    sidewaysEmaTol: 0.03,
+    pcrWeight: 18,
+  };
+}
+
+/**
+ * US Daylight Saving Time check for MCX trading hours:
+ * EDT (2nd Sun Mar .. 1st Sun Nov) -> MCX closes 23:30 IST; EST -> 23:55 IST.
+ */
+export function isUsDstForMcx(now = new Date()): boolean {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      timeZoneName: 'shortOffset',
+    }).formatToParts(now);
+    const tz = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+    return tz.includes('-4');
+  } catch {
+    const m = now.getUTCMonth();
+    return m >= 3 && m <= 9;
+  }
+}
+
 export function getMarketSession(marketGroup: 'INDEX' | 'MCX', now = new Date()): MarketSessionStatus {
   const ist = getIstParts(now);
   const isWeekend = ist.day === 0 || ist.day === 6;
+  const mcxCloseMin = isUsDstForMcx(now) ? 23 * 60 + 30 : 23 * 60 + 55;
   const openMin = marketGroup === 'INDEX' ? 9 * 60 + 15 : 9 * 60;
   const chopEndMin = marketGroup === 'INDEX' ? 9 * 60 + 45 : 9 * 60 + 20;
-  const closeMin = marketGroup === 'INDEX' ? 15 * 60 + 30 : 23 * 60 + 30;
+  const closeMin = marketGroup === 'INDEX' ? 15 * 60 + 30 : mcxCloseMin;
   const lateEntryMin = closeMin - 25;
   const eodSquareOffMin = closeMin - 15;
-  const openWindowText = marketGroup === 'INDEX' ? '09:15–15:30 IST' : '09:00–23:30 IST';
+  const mcxCloseLabel = mcxCloseMin === 23 * 60 + 30 ? '23:30' : '23:55';
+  const openWindowText = marketGroup === 'INDEX' ? '09:15–15:30 IST' : `09:00–${mcxCloseLabel} IST`;
 
   if (isWeekend) {
     return {
@@ -1921,6 +2017,48 @@ export interface LossDiagnosis {
   reportText: string;
 }
 
+export type AlgoDecision =
+  | 'ENTER_BUY_CE'
+  | 'ENTER_BUY_PE'
+  | 'EXIT_POSITION'
+  | 'HOLD_POSITION'
+  | 'WAIT';
+
+export type AlgoExitTrigger =
+  | 'Stop-Loss Hit'
+  | 'Target Hit'
+  | 'Algo Time-Stop'
+  | 'EOD Square-Off'
+  | 'Algo AI Exit'
+  | 'Manual'
+  | 'Square Off All';
+
+export interface AlgoRecentLossSnapshot {
+  symbol: string;
+  tsym: string;
+  optt: 'CE' | 'PE';
+  exitAt: string;
+  netPnlRs: number;
+  exitSpot: number;
+}
+
+export interface AlgoCycleLog {
+  id: string;
+  time: string;
+  symbol: string;
+  spot: number;
+  pcr: number;
+  expiry: string;
+  dte: number;
+  decision: AlgoDecision;
+  confidence: number;
+  guardrailReason: string;
+  model: string;
+  tokenFree: boolean;
+  directionNote?: string;
+  checklist?: ChecklistItem[];
+}
+
 export function diagnoseLosingTrade(trade: {
   symbol: string;
   contractSymbol?: string;
@@ -1936,6 +2074,12 @@ export function diagnoseLosingTrade(trade: {
   closedAt: string;
   reason: string;
   dteAtEntry?: number;
+  entryNearestSupportDistPct?: number | null;
+  entryNearestResistanceDistPct?: number | null;
+  entryIv?: number | null;
+  exitIv?: number | null;
+  entryDelta?: number | null;
+  entryTrend?: string | null;
 }): LossDiagnosis {
   const holdMinutes = Math.max(
     1,
@@ -1950,6 +2094,18 @@ export function diagnoseLosingTrade(trade: {
       ? `${trade.entrySpot.toFixed(1)} → ${trade.exitSpot.toFixed(1)} (${spotDiffPct !== null && spotDiffPct >= 0 ? '+' : ''}${spotDiffPct?.toFixed(2)}%)`
       : 'Not captured';
 
+  const thresh = getAlgoSegmentThresholds(trade.symbol);
+  const wallDistAtEntry =
+    trade.optionType === 'CE'
+      ? trade.entryNearestResistanceDistPct
+      : trade.optionType === 'PE'
+        ? trade.entryNearestSupportDistPct
+        : null;
+  const enteredNearWall =
+    typeof wallDistAtEntry === 'number' &&
+    Number.isFinite(wallDistAtEntry) &&
+    Math.abs(wallDistAtEntry) <= thresh.minSrBufferPct;
+
   const rLow = trade.reason.toLowerCase();
   let category: LossDiagnosis['category'] = 'Direction / Spot Reversal';
   let summary = 'Underlying moved against the trade thesis and triggered capital protection.';
@@ -1957,6 +2113,10 @@ export function diagnoseLosingTrade(trade: {
   if (rLow.includes('eod')) {
     category = 'Risk EOD Exit';
     summary = 'Forced square-off inside the final 15-minute EOD window to prevent overnight gap/theta risk.';
+  } else if (enteredNearWall) {
+    // Override #8: assign "S&R Wall Trap" ONLY if the wall distance stored at entry was within minSrBufferPct
+    category = 'S&R Wall Trap';
+    summary = `Entry was only ${Math.abs(wallDistAtEntry as number).toFixed(2)}% from nearest ${trade.optionType === 'CE' ? 'resistance' : 'support'} wall (≤ ${thresh.minSrBufferPct}% min buffer).`;
   } else if ((trade.dteAtEntry !== undefined && trade.dteAtEntry <= 1.5) && holdMinutes <= 35) {
     category = 'Gamma / Expiry Chop';
     summary = 'Low-DTE gamma amplified premium swings near expiry. Consider enabling <2 DTE auto-roll.';
@@ -1966,12 +2126,18 @@ export function diagnoseLosingTrade(trade: {
   } else if (holdMinutes <= 12) {
     category = 'Early Stop / Volatility Noise';
     summary = 'Stopped out quickly inside initial noise band — widen volatility-scaled SL buffer or wait for candle close.';
-  } else if (rLow.includes('wall') || (spotDiffPct !== null && Math.abs(spotDiffPct) < 0.4)) {
-    category = 'S&R Wall Trap';
-    summary = 'Entry pushed directly into a nearby multi-TF Support/Resistance or OI writer wall and reversed.';
   }
 
   const label = trade.contractSymbol || trade.symbol;
+  const ivNote =
+    trade.entryIv != null || trade.exitIv != null
+      ? `IV Entry → Exit: ${trade.entryIv != null ? `${trade.entryIv.toFixed(1)}%` : '–'} → ${trade.exitIv != null ? `${trade.exitIv.toFixed(1)}%` : '–'}`
+      : null;
+  const wallNote =
+    typeof wallDistAtEntry === 'number' && Number.isFinite(wallDistAtEntry)
+      ? `Entry Wall Dist: ${Math.abs(wallDistAtEntry).toFixed(2)}% (limit ${thresh.minSrBufferPct}%)`
+      : null;
+
   const reportText = [
     `TradeDesk Loss Diagnosis Report`,
     `Instrument: ${label} (${trade.side})`,
@@ -1979,6 +2145,10 @@ export function diagnoseLosingTrade(trade: {
     `P&L: ${formatCompactINR(trade.pnl, true)} (${trade.pnlPct.toFixed(2)}%)`,
     `Premium: ${formatOptPx(trade.entryPrice)} → ${formatOptPx(trade.exitPrice)}`,
     `Spot Entry → Exit: ${spotDeltaText}`,
+    ...(ivNote ? [ivNote] : []),
+    ...(wallNote ? [wallNote] : []),
+    ...(trade.entryDelta != null ? [`Entry Delta: ${trade.entryDelta.toFixed(3)}`] : []),
+    ...(trade.entryTrend ? [`Entry Trend: ${trade.entryTrend}`] : []),
     `Hold Duration: ${holdMinutes}m`,
     `Exit Reason: ${trade.reason}`,
     `Diagnosis: ${summary}`,

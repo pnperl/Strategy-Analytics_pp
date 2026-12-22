@@ -817,7 +817,37 @@ async function fetchYahooQuoteAndCandles(
       ? candles[candles.length - 1].c
       : 0;
   const prevClose = meta?.previousClose ?? meta?.chartPreviousClose ?? spot;
-  return { spot, prevClose, candles };
+  return { spot, prevClose, candles: normalizeCandles(candles, intervalMinutes) };
+}
+
+function normalizeCandles(bars: CandleBar[], intervalMinutes: 1 | 5 | 15 | 60): CandleBar[] {
+  if (bars.length <= 1) return bars;
+  const bucketMs = intervalMinutes * 60_000;
+  const sorted = [...bars]
+    .filter((b) => Number.isFinite(b.t) && Number.isFinite(b.c) && b.c > 0 && Number.isFinite(b.h) && Number.isFinite(b.l))
+    .sort((a, b) => a.t - b.t);
+  const out: CandleBar[] = [];
+  for (const b of sorted) {
+    const bucket = Math.floor(b.t / bucketMs) * bucketMs;
+    const prev = out[out.length - 1];
+    if (prev && Math.floor(prev.t / bucketMs) * bucketMs === bucket) {
+      // Merge Yahoo's trailing intra-bar snapshot (e.g. 10:10:01 right after 10:10:00) into the same bucket
+      prev.h = Math.max(prev.h, b.h, b.c);
+      prev.l = Math.min(prev.l, b.l, b.c);
+      prev.c = b.c;
+      prev.v = Math.max(prev.v, b.v);
+    } else {
+      out.push({
+        t: b.t,
+        o: b.o,
+        h: Math.max(b.h, b.o, b.c),
+        l: Math.min(b.l, b.o, b.c),
+        c: b.c,
+        v: b.v,
+      });
+    }
+  }
+  return out;
 }
 
 // --- Groww Index Option Chain ---
@@ -1440,7 +1470,7 @@ async function fetchGrowwIndexCandles(
       v: Number.isFinite(v) ? v : 0,
     });
   }
-  return bars.slice(-140);
+  return normalizeCandles(bars, intervalMinutes).slice(-240);
 }
 
 export async function getCandles(
@@ -1486,12 +1516,12 @@ export async function getCandles(
         sourceLabel = 'Groww Live';
       } catch {
         const y = await fetchYahooQuoteAndCandles(spec.yahooTicker, intervalMin);
-        underlyingBars = y.candles.slice(-140);
+        underlyingBars = y.candles.slice(-240);
         sourceLabel = 'Yahoo Finance (Groww Fallback)';
       }
     } else {
       const y = await fetchYahooQuoteAndCandles(spec.yahooTicker, intervalMin);
-      underlyingBars = y.candles.slice(-140);
+      underlyingBars = y.candles.slice(-240);
       sourceLabel = 'Yahoo Finance';
     }
     if (underlyingBars.length) candleCache.set(cacheKey, { data: underlyingBars, fetchedAt: Date.now() });
@@ -1503,7 +1533,7 @@ export async function getCandles(
     ]);
     const lastYahooClose = y.candles.length ? y.candles[y.candles.length - 1].c : 0;
     const scale = lastYahooClose > 0 && chain.spot > 0 ? chain.spot / lastYahooClose : 1;
-    underlyingBars = y.candles.slice(-140).map((b) => ({
+    underlyingBars = y.candles.slice(-240).map((b) => ({
       t: b.t,
       o: Number((b.o * scale).toFixed(2)),
       h: Number((b.h * scale).toFixed(2)),

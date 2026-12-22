@@ -9,8 +9,8 @@ import { GoogleGenAI } from '@google/genai';
 // - In-flight request deduplication
 // - Compact structured JSON output via response_format
 
-const MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
-type ModelId = (typeof MODELS)[number];
+export const MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
+export type ModelId = (typeof MODELS)[number];
 
 interface ModelState {
   rpmTimestamps: number[];
@@ -35,7 +35,7 @@ const inFlight = new Map<string, Promise<unknown>>();
 const WAIT_CACHE_TTL_MS = 45_000;
 
 let sharedAi: GoogleGenAI | null = null;
-function getClient(): GoogleGenAI | null {
+export function getGeminiClient(): GoogleGenAI | null {
   const key = (process.env.GEMINI_API_KEY || '').trim();
   if (!key) return null;
   if (!sharedAi) {
@@ -46,6 +46,9 @@ function getClient(): GoogleGenAI | null {
   }
   return sharedAi;
 }
+function getClient(): GoogleGenAI | null {
+  return getGeminiClient();
+}
 
 function pruneRpm(state: ModelState, now = Date.now()): number {
   const cutoff = now - 60_000;
@@ -53,7 +56,7 @@ function pruneRpm(state: ModelState, now = Date.now()): number {
   return state.rpmTimestamps.length;
 }
 
-function parseRetryDelayMs(errText: string): number {
+export function parseRetryDelayMs(errText: string): number {
   const m = errText.match(/retry[^\d]{0,16}(\d+(?:\.\d+)?)\s*(s|sec|seconds|ms)?/i);
   if (!m) return 25_000;
   const val = Number(m[1]);

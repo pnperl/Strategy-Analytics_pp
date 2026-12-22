@@ -39,8 +39,40 @@ import { DataQualityBadge, deriveDataQualityLevel } from './components/DataQuali
 import { FnoHubView } from './components/fno/FnoHubView';
 import { PositionRail } from './components/fno/PositionRail';
 import { ServiceStatusLeds } from './components/ServiceStatusLeds';
-import { PaperProvider } from './context/PaperContext';
+import { PaperProvider, usePaper } from './context/PaperContext';
+import { useAlgoScheduler } from './hooks/useAlgoScheduler';
 import type { TDSearchResult } from './types/tradedesk';
+
+function AlgoSchedulerMount() {
+  const paper = usePaper();
+  const sched = useAlgoScheduler({
+    account: paper.account,
+    rulesLoaded: paper.rulesLoaded,
+    equity: paper.metrics.equity,
+    soundSettings: paper.soundSettings,
+    updateLiveOptionPrice: paper.updateLiveOptionPrice,
+    placeOrder: paper.placeOrder,
+    closePosition: paper.closePosition,
+    addCycleLog: paper.addCycleLog,
+    addLog: paper.addLog,
+    recordCycleTiming: paper.recordCycleTiming,
+  });
+
+  useEffect(() => {
+    paper.registerAlgoRunner(() => sched.runCycleNow({ isAuto: false }));
+    return () => paper.registerAlgoRunner(null);
+  }, [paper.registerAlgoRunner, sched.runCycleNow]);
+
+  useEffect(() => {
+    paper.setAlgoSchedulerState({
+      running: sched.running,
+      countdownSec: sched.countdownSec,
+      lastStatusText: sched.lastStatusText,
+    });
+  }, [sched.running, sched.countdownSec, sched.lastStatusText, paper.setAlgoSchedulerState]);
+
+  return null;
+}
 
 interface TickerItem {
   id: string;
@@ -607,6 +639,7 @@ export default function App() {
 
   return (
     <PaperProvider quoteTickVersion={quoteTickVersion}>
+    <AlgoSchedulerMount />
     <div className="h-screen flex flex-col bg-slate-100 dark:bg-[#0a0e17] text-slate-900 dark:text-slate-100 overflow-hidden selection:bg-amber-500/30">
       {/* Top Bar */}
       <header className="shrink-0 z-40 bg-white dark:bg-[#0d1320] border-b border-slate-200 dark:border-[#23314c]">

@@ -1,0 +1,125 @@
+{
+  "users": {
+    "u_605f8e5b819d44d2bbfc": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-22T13:31:06.690Z"
+    },
+    "u_d9a87153f78d45058c63": {
+      "trackedPositions": [
+        {
+          "id": "mxyqdx68_47uid",
+          "symbol": "MCX_GOLDM",
+          "contractSymbol": "MCX_GOLDM29DEC26123500PE",
+          "side": "BUY",
+          "qty": 10,
+          "entryPrice": 1828.5,
+          "sl": 1499.37,
+          "target": 2413.62,
+          "openedAt": "2026-12-22T13:19:56.720Z",
+          "isOption": true,
+          "maxHoldMin": 90,
+          "dteAtEntry": 6.86
+        },
+        {
+          "id": "mxyqcxx4_y066w",
+          "symbol": "MCX_SILVERM",
+          "contractSymbol": "MCX_SILVERM28DEC26148000PE",
+          "side": "BUY",
+          "qty": 5,
+          "entryPrice": 3175,
+          "sl": 2603.5,
+          "target": 4191,
+          "openedAt": "2026-12-22T13:19:11.032Z",
+          "isOption": true,
+          "maxHoldMin": 90,
+          "dteAtEntry": 5.86
+        }
+      ],
+      "pendingTriggers": [
+        {
+          "positionId": "mxyqcxx4_y066w",
+          "symbol": "MCX_SILVERM",
+          "contractSymbol": "MCX_SILVERM28DEC26148000PE",
+          "exitPrice": 2582.5,
+          "reason": "Server Stop-Loss hit",
+          "triggeredAt": "2026-12-22T14:40:04.890Z"
+        },
+        {
+          "positionId": "mxyqdx68_47uid",
+          "symbol": "MCX_GOLDM",
+          "contractSymbol": "MCX_GOLDM29DEC26123500PE",
+          "exitPrice": 1488.5,
+          "reason": "Server Stop-Loss hit",
+          "triggeredAt": "2026-12-22T14:43:59.938Z"
+        }
+      ],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-22T14:20:13.295Z"
+    },
+    "u_90545950fea34635a962": {
+      "trackedPositions": [
+        {
+          "id": "mxyuk8br_y7m8z",
+          "symbol": "MCX_CRUDEOILM",
+          "contractSymbol": "MCX_CRUDEOILM15JAN277750CE",
+          "side": "BUY",
+          "qty": 10,
+          "entryPrice": 362.7,
+          "sl": 297.41,
+          "target": 478.76,
+          "openedAt": "2026-12-22T15:16:49.575Z",
+          "isOption": true,
+          "maxHoldMin": 90,
+          "dteAtEntry": 23.78
+        }
+      ],
+      "pendingTriggers": [
+        {
+          "positionId": "mxyuk8br_y7m8z",
+          "symbol": "MCX_CRUDEOILM",
+          "contractSymbol": "MCX_CRUDEOILM15JAN277750CE",
+          "exitPrice": 374.1,
+          "reason": "Algo Time-Stop",
+          "triggeredAt": "2026-12-22T16:48:10.916Z"
+        }
+      ],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-22T16:00:59.270Z"
+    },
+    "algo-engine-test-1797956007900-3436": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "pos-sl-1797956007900-3436",
+        "pos-tg-1797956007900-3436",
+        "pos-ts-exit-1797956007900-3436",
+        "pos-ts-hold-1797956007900-3436"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-22T16:13:27.904Z"
+    },
+    "algo-engine-test-1797958437213-1958": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "pos-sl-1797958437213-1958",
+        "pos-tg-1797958437213-1958",
+        "pos-ts-exit-1797958437213-1958",
+        "pos-ts-hold-1797958437213-1958"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-22T16:53:57.217Z"
+    }
+  },
+  "lastCheckAt": "2026-12-22T06:00:14.000Z"
+}

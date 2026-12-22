@@ -90,8 +90,8 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
   const session = useMemo(() => getMarketSession(spec.marketGroup), [spec.marketGroup, tickSeed]);
   const fallbackExpiries = useMemo(() => getAvailableExpiries(spec), [spec]);
   const activeExpiry = useMemo(
-    () => selectActiveExpiry(spec, preferredExpiry, account.algo.autoRollLowDte),
-    [spec, preferredExpiry, account.algo.autoRollLowDte]
+    () => selectActiveExpiry(spec, preferredExpiry, account.algo.rollExpiryUnder2Dte),
+    [spec, preferredExpiry, account.algo.rollExpiryUnder2Dte]
   );
 
   // Fetch live Groww option chain & 15m candles from server (never fakes live data on failure)
@@ -360,8 +360,8 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
         memory: account.guardrailMemory,
         configuredSlPct: account.algo.maxSlPct,
         configuredTargetPct: account.algo.targetPct,
-        configuredMaxHoldMin: account.algo.maxHoldMin,
-        minConfidence: account.algo.minConfidence,
+        configuredMaxHoldMin: account.algo.maxHoldMinutes,
+        minConfidence: account.algo.minConfidencePct,
       }),
     [chain, direction, srReport, session, account.guardrailMemory, account.algo]
   );
@@ -478,8 +478,8 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
             <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
-                checked={account.algo.autoRollLowDte}
-                onChange={(e) => updateAlgo('autoRollLowDte', e.target.checked)}
+                checked={account.algo.rollExpiryUnder2Dte}
+                onChange={(e) => updateAlgo('rollExpiryUnder2Dte', e.target.checked)}
                 className="w-3.5 h-3.5 accent-amber-500"
               />
               Auto-roll &lt;2 DTE
@@ -702,7 +702,7 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
               srReport={srReport}
               guardrail={guardrail}
               liveSpotPrices={liveSpotPrices}
-              autoRollLowDte={account.algo.autoRollLowDte}
+              autoRollLowDte={account.algo.rollExpiryUnder2Dte}
               slPct={account.algo.maxSlPct}
               targetPct={account.algo.targetPct}
               onSendToPaper={(draft) => {
