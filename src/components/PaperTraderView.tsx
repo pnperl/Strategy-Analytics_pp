@@ -545,8 +545,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             symbol: sym,
             spot,
             pcr: ch.pcr,
-            expiry: exp.shortLabel,
-            dte: exp.dte,
+            expiry: ch.expiry.shortLabel,
+            dte: ch.expiry.dte,
             directionNote: dir.directionNote,
             action: gr.canEnter ? 'SKIP' : 'WAIT',
             guardrailNote: alreadyOpen
@@ -576,8 +576,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 dayChgPct: ch.dayChgPct,
                 pcr: ch.pcr,
                 maxPain: ch.maxPainStrike,
-                expiry: exp.shortLabel,
-                dte: exp.dte,
+                expiry: ch.expiry.shortLabel,
+                dte: ch.expiry.dte,
                 bias: dir.bias,
                 score: dir.score,
                 confidence: dir.confidence,
@@ -605,8 +605,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                   symbol: sym,
                   spot,
                   pcr: ch.pcr,
-                  expiry: exp.shortLabel,
-                  dte: exp.dte,
+                  expiry: ch.expiry.shortLabel,
+                  dte: ch.expiry.dte,
                   directionNote: dir.directionNote,
                   action: 'WAIT',
                   guardrailNote: `AI vetoed entry (${aiModel}): ${data.plan.rationale?.[0] || 'weak conviction'}`,
@@ -625,7 +625,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         const leg = gr.suggestedLeg!;
         const freshEntry = await refreshContractLiveQuote({
           symbol: sym,
-          expiry: exp.dateIso,
+          expiry: ch.expiry.dateIso,
           strike: leg.strike,
           type: leg.type,
           contractSymbol: leg.contractSymbol,
@@ -637,7 +637,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         }
         const entryPx = freshEntry.ltp;
         const entrySpotPx = freshEntry.spot || spot;
-        const qty = spec.lotSize * cfg.lotsPerTrade;
+        const lotSize = ch.spec.lotSize || spec.lotSize;
+        const qty = lotSize * cfg.lotsPerTrade;
         const sl = Number((entryPx * (1 - gr.effectiveSlPct / 100)).toFixed(2));
         const tg = Number((entryPx * (1 + gr.effectiveTargetPct / 100)).toFixed(2));
         const placed = placeOrder({
@@ -647,7 +648,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           orderType: 'MARKET',
           qty,
           lots: cfg.lotsPerTrade,
-          lotSize: spec.lotSize,
+          lotSize,
           isOption: true,
           optionType: leg.type,
           strike: leg.strike,

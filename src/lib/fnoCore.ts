@@ -1645,9 +1645,12 @@ export function pickSlightItmOption(
   optionType: OptionType
 ): OptionLeg | null {
   const targetDelta = chain.expiry.isLowDte ? 0.63 : 0.56;
-  const candidates = chain.rows
+  const sideLegs = chain.rows
     .map((r) => (optionType === 'CE' ? r.ce : r.pe))
-    .filter((leg) => leg.ltp > 0.5 && leg.volume > 0);
+    .filter((leg) => leg.ltp > 0.5);
+  // Prefer volume-verified strikes; fall back to OI-screened strikes when a feed omits option volume (e.g. Groww MCX).
+  const volFiltered = sideLegs.filter((leg) => leg.volume > 0);
+  const candidates = volFiltered.length ? volFiltered : sideLegs.filter((leg) => leg.oi > 0);
   if (!candidates.length) return null;
   return candidates.sort(
     (a, b) => Math.abs(Math.abs(a.delta) - targetDelta) - Math.abs(Math.abs(b.delta) - targetDelta)
@@ -1767,10 +1770,19 @@ export function evaluateEntryGuardrails(params: {
   // 4. Slight-ITM strike pick (~0.56 normal, ~0.63 low-DTE)
   const suggestedLeg = optionType ? pickSlightItmOption(chain, optionType) : null;
   if (suggestedLeg) {
+    const volNote = suggestedLeg.volume > 0 ? '' : ' · OI-screened (feed omits volume)';
     checklist.push({
       rule: 'Slight-ITM Selection',
-      status: chain.expiry.isLowDte ? 'WARN' : 'PASS',
-      detail: `${suggestedLeg.strike} ${suggestedLeg.type} (Δ ${suggestedLeg.delta.toFixed(2)}, target ~${chain.expiry.isLowDte ? '0.63' : '0.56'})`,
+      status: chain.expiry.isLowDte || suggestedLeg.volume <= 0 ? 'WARN' : 'PASS',
+      detail: `${suggestedLeg.strike} ${suggestedLeg.type} (Δ ${suggestedLeg.delta.toFixed(2)}, target ~${chain.expiry.isLowDte ? '0.63' : '0.56'}${volNote})`,
+    });
+  } else if (optionType) {
+    hardBlock = true;
+    blockReason = blockReason || `No liquid ${optionType} contract found (LTP > ₹0.50 with volume/OI)`;
+    checklist.push({
+      rule: 'Slight-ITM Selection',
+      status: 'FAIL',
+      detail: `No active ${optionType} strike with LTP > ₹0.50 and volume or OI`,
     });
   }
 
@@ -1890,9 +1902,9 @@ export function evaluateEntryGuardrails(params: {
     effectiveTargetPct,
     effectiveMaxHoldMin,
     checklist,
-    guardrailNote: hardBlock
-      ? `WAIT (zero-token fast-path): ${blockReason}`
-      : `CLEAR: ${suggestedLeg?.contractSymbol} · SL ${effectiveSlPct}% · Target ${effectiveTargetPct}% · Hold ≤${effectiveMaxHoldMin}m`,
+    guardrailNote: hardBlock || !suggestedLeg
+      ? `WAIT (zero-token fast-path): ${blockReason || 'No liquid option contract found'}`
+      : `CLEAR: ${suggestedLeg.contractSymbol} · SL ${effectiveSlPct}% · Target ${effectiveTargetPct}% · Hold ≤${effectiveMaxHoldMin}m`,
   };
 }
 

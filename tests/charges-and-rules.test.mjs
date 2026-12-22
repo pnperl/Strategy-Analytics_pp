@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadTdEngine } from './engine-helpers.mjs';
-import { FNO_SYMBOL_MAP, getEffectiveLotSize } from '../src/lib/fnoCore.ts';
+import {
+  FNO_SYMBOL_MAP,
+  getEffectiveLotSize,
+  pickSlightItmOption,
+  evaluateEntryGuardrails,
+} from '../src/lib/fnoCore.ts';
 
 const { TD, TD_CHARGE_RATES } = loadTdEngine({ withData: false });
 
@@ -91,4 +96,94 @@ test('Prompt 7: SENSEX effective lot size switches from 20 to 25 on 2027-01-01; 
   assert.equal(getEffectiveLotSize('SENSEX', '2026-12-30'), 20);
   assert.equal(getEffectiveLotSize('SENSEX', '2027-01-01'), 25);
   assert.equal(FNO_SYMBOL_MAP.MCX_ZINC.yahooTicker, '');
+});
+
+test('Algo strike selection falls back to OI when feed omits volume (Groww MCX) and never emits CLEAR: undefined', () => {
+  const spec = FNO_SYMBOL_MAP.MCX_SILVERM;
+  const makeLeg = (strike, type, delta, ltp, volume, oi) => ({
+    contractSymbol: `${spec.id}28DEC26${strike}${type}`,
+    strike,
+    type,
+    ltp,
+    bid: ltp,
+    ask: ltp,
+    chg: 0,
+    chgPct: 0,
+    iv: 25,
+    delta,
+    gamma: 0,
+    theta: 0,
+    vega: 0,
+    oi,
+    oiChg: 0,
+    volume,
+    buildup: 'Short Buildup',
+  });
+  const baseChain = {
+    symbol: 'MCX_SILVERM',
+    spec,
+    spot: 148392,
+    prevClose: 148500,
+    dayChgPct: -0.07,
+    expiry: { dateIso: '2026-12-28', label: '28 Dec 2026', shortLabel: '28DEC', dte: 6, isLowDte: false },
+    source: 'Groww MCX Live',
+    updatedAt: new Date().toISOString(),
+    atmStrike: 148000,
+    rows: [
+      { strike: 148000, isAtm: true, ce: makeLeg(148000, 'CE', 0.54, 2900, 0, 5000), pe: makeLeg(148000, 'PE', -0.46, 2730, 0, 6360) },
+      { strike: 150000, isAtm: false, ce: makeLeg(150000, 'CE', 0.43, 1800, 0, 4200), pe: makeLeg(150000, 'PE', -0.57, 3794.5, 0, 23710) },
+    ],
+    totalCeOi: 9200,
+    totalPeOi: 30070,
+    totalCeOiChg: 0,
+    totalPeOiChg: 0,
+    pcr: 0.77,
+    oiChgPcr: 0,
+    netPeMinusCeOiChg: 0,
+    maxPainStrike: 148000,
+    callWallStrike: 150000,
+    putWallStrike: 146000,
+    maxCeOi: 5000,
+    maxPeOi: 23710,
+    freshCallWriteStrikes: [],
+    freshPutWriteStrikes: [],
+  };
+
+  // MCX volume=0 chain still selects the slight-ITM PE (~-0.56 delta) via OI
+  const picked = pickSlightItmOption(baseChain, 'PE');
+  assert.equal(picked?.contractSymbol, 'MCX_SILVERM28DEC26150000PE');
+
+  // Empty-liquidity chain (volume=0 AND oi=0) blocks entry with clear FAIL note, never "CLEAR: undefined"
+  const deadChain = {
+    ...baseChain,
+    rows: [
+      { strike: 148000, isAtm: true, ce: makeLeg(148000, 'CE', 0.54, 2900, 0, 0), pe: makeLeg(148000, 'PE', -0.46, 2730, 0, 0) },
+    ],
+  };
+  const evalDead = evaluateEntryGuardrails({
+    chain: deadChain,
+    direction: {
+      bias: 'BEAR',
+      score: -4,
+      confidence: 80,
+      oiFlowLabel: 'Call Writing Dominance',
+      directionNote: 'BEAR (-4/5)',
+      rsi14: 45,
+      ema9: 148200,
+      ema21: 148400,
+      macdHist: -10,
+      vwap: 148500,
+      factors: [],
+    },
+    sr: { supports: [], resistances: [], nearestSupport: null, nearestResistance: null, distToS1Pct: null, distToR1Pct: null, hasVerified: false, summary: '' },
+    session: { isOpen: true, label: 'MCX Live', detail: '', isOpeningChop: false, isLateEntryCutoff: false, minutesToClose: 300, marketGroup: 'MCX', istTimeLabel: '14:44' },
+    memory: { lastStopOutBySide: {}, strikeLosses: {}, lastOppositeFlip: {} },
+    configuredSlPct: 18,
+    configuredTargetPct: 32,
+    configuredMaxHoldMin: 90,
+    minConfidence: 65,
+  });
+  assert.equal(evalDead.canEnter, false);
+  assert.ok(!evalDead.guardrailNote.includes('undefined'), `guardrailNote must not contain undefined: ${evalDead.guardrailNote}`);
+  assert.ok(evalDead.guardrailNote.startsWith('WAIT'), `Expected WAIT note when no contract found, got: ${evalDead.guardrailNote}`);
 });
