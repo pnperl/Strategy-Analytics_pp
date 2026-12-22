@@ -340,18 +340,19 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
               >
                 JSON
               </button>
-            {plan.action !== 'WAIT' && guardrail.suggestedLeg && !aiBlockedReason && (
+            {plan.action !== 'WAIT' && guardrail.suggestedLeg && !aiBlockedReason && chain.spec.lotSize !== null && chain.spec.lotSize > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   const leg = guardrail.suggestedLeg!;
+                  const lot = chain.spec.lotSize!;
                   onSendToPaper({
                     symbol: chain.symbol,
                     contractSymbol: leg.contractSymbol,
                     side: 'BUY',
-                    qty: chain.spec.lotSize,
+                    qty: lot,
                     lots: 1,
-                    lotSize: chain.spec.lotSize,
+                    lotSize: lot,
                     isOption: true,
                     optionType: leg.type,
                     strike: leg.strike,

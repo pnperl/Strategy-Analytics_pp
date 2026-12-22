@@ -1596,6 +1596,20 @@
     gst: _curSched ? _curSched.gst * 100 : 18,
     slippagePct: 0.05
   };
+  B.getSlippageDec = function (asOfDate) {
+    const rules = (typeof globalThis !== 'undefined' && globalThis.TD_MARKET_RULES) || null;
+    const rows = rules && rules.groups && rules.groups.charges;
+    if (!Array.isArray(rows)) return null;
+    const d = (asOfDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    let best = null;
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r && r.key === 'slippage.defaultBps' && r.effectiveFrom <= d && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+        best = r;
+      }
+    }
+    return best && isFinite(Number(best.value)) ? Number(best.value) / 10000 : null;
+  };
   B.charges = function (px, qty, side, product, C, meta) {
     meta = meta || {};
     const t = px * qty;
@@ -1962,6 +1976,17 @@
     const tf = opt.tf || '1D', bars = opt.bars || 250, minConf = opt.minConf || 40, types = opt.types || P.LIST, res = {};
     for (const t of types) res[t] = { n: 0, wins: [0, 0, 0], sum: [0, 0, 0], rets: [[], [], []], dirs: {} };
     const hold = [5, 10, 20];
+    const slipDec = opt.slippageDec !== undefined && isFinite(Number(opt.slippageDec))
+      ? Number(opt.slippageDec)
+      : B.getSlippageDec();
+    if (slipDec === null) {
+      const emptyRows = [];
+      emptyRows.randomBaseline = hold.map((hh) => ({ bars: hh, n: 0, avg: 0, win: 0 }));
+      emptyRows.excludedCorporateActions = [];
+      emptyRows.rulesError = 'Market rules not loaded: slippage.defaultBps unavailable from /api/config/rules.';
+      emptyRows.survivorshipNotice = "Today's constituents are survivorship-biased.";
+      return emptyRows;
+    }
     const excludedCorpActions = [];
     // Track non-overlapping random baseline returns on matched dates
     const randWins = [0, 0, 0], randSum = [0, 0, 0], randN = [0, 0, 0];
@@ -1987,11 +2012,11 @@
           if (nonOverlapUntil[keyNo] !== undefined && i < nonOverlapUntil[keyNo]) continue;
           nonOverlapUntil[keyNo] = i + 20;
           last[p.type] = i;
-          const entry = s.o[i + 1] * (1 + 0.0005);
+          const entry = s.o[i + 1] * (1 + slipDec);
           for (let h = 0; h < 3; h++) {
             const j = i + 1 + hold[h];
             if (j >= s.n) continue;
-            const exit = s.c[j] * (1 - 0.0005), r = d * (exit / entry - 1) * 100 - 0.02;
+            const exit = s.c[j] * (1 - slipDec), r = d * (exit / entry - 1) * 100 - 0.02;
             const o = res[p.type]; o.n += h === 0 ? 1 : 0; if (r > 0) o.wins[h]++; o.sum[h] += r; o.rets[h].push(r);
             // Random-entry baseline on the exact same date & holding window across the next available direction (deterministic long baseline)
             const rBase = (exit / entry - 1) * 100 - 0.02;

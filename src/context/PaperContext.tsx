@@ -18,6 +18,11 @@ import {
   triggerAlert,
 } from '../lib/soundAlerts';
 import { getAuthHeaders } from '../lib/authClient';
+import {
+  getMarketRulesState,
+  subscribeMarketRules,
+  type MarketRulesLoadStatus,
+} from '../lib/marketRulesClient';
 
 export type PaperOrderSide = 'BUY' | 'SELL';
 export type PaperOrderType = 'MARKET' | 'LIMIT';
@@ -361,7 +366,18 @@ export interface PaperContextValue {
   addScanAudit: (entry: Omit<ScanCycleAuditEntry, 'id' | 'ts'>) => void;
   orderDraft: PaperOrderDraft | null;
   setOrderDraft: (draft: PaperOrderDraft | null) => void;
-  serverSafetyStatus: { trackedCount: number; staleCount: number; lastCheckAt: string | null };
+  serverSafetyStatus: {
+    trackedCount: number;
+    staleCount: number;
+    missingBracketIds: string[];
+    lastCheckAt: string | null;
+    storageMode: 'file' | 'database';
+    isTemporary: boolean;
+    storageWarning: string | null;
+  };
+  rulesLoaded: boolean;
+  rulesStatus: MarketRulesLoadStatus;
+  rulesError: string | null;
   metrics: {
     deployed: number;
     unrealised: number;
@@ -394,11 +410,28 @@ export function PaperProvider({
   const [fnoFeedError, setFnoFeedError] = useState<string | null>(null);
   const [serverStaleIds, setServerStaleIds] = useState<string[]>([]);
   const [orderDraft, setOrderDraft] = useState<PaperOrderDraft | null>(null);
-  const [serverSafetyStatus, setServerSafetyStatus] = useState<{ trackedCount: number; staleCount: number; lastCheckAt: string | null }>({
+  const [serverSafetyStatus, setServerSafetyStatus] = useState<{
+    trackedCount: number;
+    staleCount: number;
+    missingBracketIds: string[];
+    lastCheckAt: string | null;
+    storageMode: 'file' | 'database';
+    isTemporary: boolean;
+    storageWarning: string | null;
+  }>({
     trackedCount: 0,
     staleCount: 0,
+    missingBracketIds: [],
     lastCheckAt: null,
+    storageMode: 'file',
+    isTemporary: true,
+    storageWarning: 'Storage is temporary: paper positions and stops will be lost on restart',
   });
+  const [rulesState, setRulesState] = useState(() => getMarketRulesState());
+  useEffect(() => {
+    setRulesState(getMarketRulesState());
+    return subscribeMarketRules(setRulesState);
+  }, []);
 
   const soundRef = useRef(soundSettings);
   soundRef.current = soundSettings;
@@ -682,6 +715,9 @@ export function PaperProvider({
 
   const placeOrder: PaperContextValue['placeOrder'] = useCallback(
     (draft) => {
+      if (!getMarketRulesState().loaded) {
+        return { ok: false, error: 'Market rules not loaded. Paper order entry is disabled.' };
+      }
       if (draft.synthetic) {
         return { ok: false, error: 'Paper orders are disabled on synthetic/SAMPLE data.' };
       }
@@ -1145,12 +1181,34 @@ export function PaperProvider({
         if (!resp.ok) return;
         const data = await resp.json();
         const staleIds = Array.isArray(data.stalePositionIds) ? (data.stalePositionIds as string[]) : [];
+        const missingIds = Array.isArray(data.missingBracketIds) ? (data.missingBracketIds as string[]) : [];
         setServerStaleIds(staleIds);
         setServerSafetyStatus({
           trackedCount: Number(data.trackedCount || 0),
           staleCount: staleIds.length,
+          missingBracketIds: missingIds,
           lastCheckAt: data.lastCheckAt || null,
+          storageMode: data.storageMode === 'database' ? 'database' : 'file',
+          isTemporary: data.isTemporary !== false,
+          storageWarning: typeof data.storageWarning === 'string' ? data.storageWarning : null,
         });
+        if (data.reconciliation && Array.isArray(data.reconciliation.restored) && data.reconciliation.restored.length > 0) {
+          const restoredMap = new Map<string, { sl: number | null; target: number | null; maxHoldMin?: number }>(
+            data.reconciliation.restored.map((r: { positionId: string; sl: number | null; target: number | null; maxHoldMin?: number }) => [r.positionId, r])
+          );
+          setAccount((prev) => {
+            let anyRestored = false;
+            const nextPos = prev.positions.map((p) => {
+              const r = restoredMap.get(p.id);
+              if (r && p.sl === null && p.target === null && (r.sl !== null || r.target !== null)) {
+                anyRestored = true;
+                return { ...p, sl: r.sl, target: r.target, maxHoldMin: r.maxHoldMin ?? p.maxHoldMin };
+              }
+              return p;
+            });
+            return anyRestored ? { ...prev, positions: nextPos } : prev;
+          });
+        }
         if (Array.isArray(data.triggered) && data.triggered.length > 0) {
           setAccount((prev) => {
             let state = prev;
@@ -1240,6 +1298,9 @@ export function PaperProvider({
     orderDraft,
     setOrderDraft,
     serverSafetyStatus,
+    rulesLoaded: rulesState.loaded,
+    rulesStatus: rulesState.status,
+    rulesError: rulesState.error,
     metrics,
     quoteTickVersion,
   };

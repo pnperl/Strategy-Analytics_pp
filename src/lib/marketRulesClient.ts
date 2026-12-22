@@ -15,8 +15,18 @@ export interface MarketRulesConfig {
   schemaVersion: number;
   description?: string;
   groups: Record<string, MarketRuleRow[]>;
-  exchangeHolidays: Array<{ date: string; name: string; exchange?: string }>;
+  exchangeHolidays: Array<{ date: string; name: string; exchange?: string; source?: string }>;
   calendarEventsFile?: string;
+}
+
+export interface ConfigAuditWarning {
+  file: 'config/market-rules.json' | 'config/calendar-events.json';
+  type: 'stale_verified' | 'effective_no_newer';
+  key: string;
+  effectiveFrom?: string;
+  lastVerified?: string;
+  ageDays?: number;
+  message: string;
 }
 
 export interface MarketRulesApiResponse {
@@ -27,12 +37,57 @@ export interface MarketRulesApiResponse {
   overridePath: string;
   staleness: Record<string, { badge: 'ok' | 'amber' | 'red'; reason: string | null }>;
   persistenceNotice: string;
+  storage?: {
+    mode: 'file' | 'database';
+    isTemporary: boolean;
+    description: string;
+    warning: string | null;
+  };
+  audit?: {
+    checkedAt: string;
+    warningCount: number;
+    warnings: ConfigAuditWarning[];
+    unverifiedCalendarEvents: number;
+    unverifiedHolidays: number;
+  };
 }
 
-let cachedRules: MarketRulesConfig | null = null;
+export type MarketRulesLoadStatus = 'loading' | 'loaded' | 'error';
+
+export interface MarketRulesRuntimeState {
+  status: MarketRulesLoadStatus;
+  loaded: boolean;
+  error: string | null;
+  rules: MarketRulesConfig | null;
+  warnings: ConfigAuditWarning[];
+}
+
+let state: MarketRulesRuntimeState = {
+  status: 'loading',
+  loaded: false,
+  error: null,
+  rules: null,
+  warnings: [],
+};
+
+type Listener = (next: MarketRulesRuntimeState) => void;
+const listeners = new Set<Listener>();
+
+function emitState() {
+  for (const fn of listeners) fn(state);
+}
+
+export function subscribeMarketRules(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function getMarketRulesState(): MarketRulesRuntimeState {
+  return state;
+}
 
 export function getCachedMarketRules(): MarketRulesConfig | null {
-  return cachedRules;
+  return state.rules;
 }
 
 export function lookupRuleValue(
@@ -54,43 +109,77 @@ export function lookupRuleValue(
   return best ? best.value : null;
 }
 
-export function applyMarketRulesToRuntime(rules: MarketRulesConfig): void {
-  cachedRules = rules;
+export function clearMarketRulesFromRuntime(errorMessage: string): void {
+  setRuntimeMarketRules(null);
+  for (const spec of Object.values(FNO_SYMBOL_MAP)) {
+    spec.lotSize = null;
+  }
+  if (typeof window !== 'undefined') {
+    delete (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig }).TD_MARKET_RULES;
+  }
+  state = {
+    status: 'error',
+    loaded: false,
+    error: errorMessage,
+    rules: null,
+    warnings: [],
+  };
+  emitState();
+}
+
+export function applyMarketRulesToRuntime(
+  rules: MarketRulesConfig,
+  warnings: ConfigAuditWarning[] = []
+): void {
   setRuntimeMarketRules(rules);
 
-  // Also sync index & MCX lot sizes / strike steps into FNO_SYMBOL_MAP for current date
+  // Sync index & MCX lot sizes / strike steps strictly from /api/config/rules
   const today = new Date().toISOString().slice(0, 10);
   for (const [id, spec] of Object.entries(FNO_SYMBOL_MAP)) {
     if (spec.marketGroup === 'INDEX') {
       const lot = lookupRuleValue(rules, 'indexLots', id, today);
       const step = lookupRuleValue(rules, 'indexStrikeSteps', id, today);
-      if (lot && lot > 0) spec.lotSize = lot;
+      spec.lotSize = lot && lot > 0 ? lot : null;
       if (step && step > 0) spec.strikeStep = step;
     } else {
       const lot = lookupRuleValue(rules, 'mcxContracts', `${id}.lot`, today);
       const step = lookupRuleValue(rules, 'mcxContracts', `${id}.step`, today);
-      if (lot && lot > 0) spec.lotSize = lot;
+      spec.lotSize = lot && lot > 0 ? lot : null;
       if (step && step > 0) spec.strikeStep = step;
     }
   }
 
-  // Expose on window for td-core.js / charge-rates.js compatibility
+  // Expose on window for td-core.js (slippage & charges)
   if (typeof window !== 'undefined') {
     (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig }).TD_MARKET_RULES = rules;
   }
+
+  state = {
+    status: 'loaded',
+    loaded: true,
+    error: null,
+    rules,
+    warnings,
+  };
+  emitState();
 }
 
 export async function fetchAndApplyMarketRules(): Promise<MarketRulesApiResponse | null> {
   try {
     const resp = await fetch('/api/config/rules', { cache: 'no-store' });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      clearMarketRulesFromRuntime(`HTTP ${resp.status} loading /api/config/rules`);
+      return null;
+    }
     const data = (await resp.json()) as MarketRulesApiResponse;
     if (data?.ok && data.rules) {
-      applyMarketRulesToRuntime(data.rules);
+      applyMarketRulesToRuntime(data.rules, data.audit?.warnings || []);
       return data;
     }
+    clearMarketRulesFromRuntime('Invalid response from /api/config/rules');
     return null;
-  } catch {
+  } catch (err) {
+    clearMarketRulesFromRuntime(err instanceof Error ? err.message : 'Network error loading /api/config/rules');
     return null;
   }
 }

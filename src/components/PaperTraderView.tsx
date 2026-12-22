@@ -104,6 +104,9 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
     orderDraft,
     setOrderDraft,
     serverSafetyStatus,
+    rulesLoaded,
+    rulesStatus,
+    rulesError,
     metrics,
   } = usePaper();
 
@@ -250,6 +253,10 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
   const handleSubmitOrder = (e: React.FormEvent) => {
     e.preventDefault();
     setOrderError(null);
+    if (!rulesLoaded) {
+      setOrderError('Market rules not loaded — paper order entry is disabled.');
+      return;
+    }
     const slVal = slInput.trim() ? Number(slInput) : null;
     const tgVal = targetInput.trim() ? Number(targetInput) : null;
     const res = placeOrder({
@@ -637,7 +644,12 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         }
         const entryPx = freshEntry.ltp;
         const entrySpotPx = freshEntry.spot || spot;
-        const lotSize = ch.spec.lotSize || spec.lotSize;
+        const lotSize = ch.spec.lotSize;
+        if (!rulesLoaded || !lotSize || lotSize <= 0) {
+          skipped++;
+          addLog('warn', `Entry skipped for ${leg.contractSymbol}: market rules / lot size unavailable.`);
+          continue;
+        }
         const qty = lotSize * cfg.lotsPerTrade;
         const sl = Number((entryPx * (1 - gr.effectiveSlPct / 100)).toFixed(2));
         const tg = Number((entryPx * (1 + gr.effectiveTargetPct / 100)).toFixed(2));
@@ -716,6 +728,21 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
 
   return (
     <div className="max-w-[1540px] mx-auto space-y-4">
+      {rulesStatus === 'error' && (
+        <div className="rounded-lg border border-rose-500/60 bg-rose-600/15 px-4 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-200">
+          Market rules not loaded — paper order entry and F&amp;O quantity calculations are disabled. ({rulesError || 'API error'})
+        </div>
+      )}
+      {serverSafetyStatus.isTemporary && (
+        <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+          Storage is temporary: paper positions and stops will be lost on restart
+        </div>
+      )}
+      {serverSafetyStatus.missingBracketIds.length > 0 && (
+        <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+          Post-restart reconciliation: {serverSafetyStatus.missingBracketIds.length} open position(s) have no saved server bracket. Review and set SL/Target immediately.
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
@@ -1115,8 +1142,10 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                   <input type="number" step="0.05" value={orderType === 'LIMIT' || isOptionOrder ? limitPrice : effectivePrice.toFixed(2)} disabled={orderType === 'MARKET' && !isOptionOrder} onChange={(e) => setLimitPrice(e.target.value)} className="w-full h-9 px-2 rounded-lg bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] font-mono-num disabled:opacity-65" />
                 </div>
                 <div>
-                  <label className="block text-[11px] text-slate-500 mb-1">Quantity {optionMeta.lotSize ? `(lot ${optionMeta.lotSize})` : ''}</label>
-                  <input type="number" min={1} value={qtyInput} onChange={(e) => setQtyInput(e.target.value)} className="w-full h-9 px-2 rounded-lg bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] font-mono-num" />
+                  <label className="block text-[11px] text-slate-500 mb-1">
+                    Quantity {rulesLoaded && optionMeta.lotSize ? `(lot ${optionMeta.lotSize})` : isOptionOrder ? '(lot unavailable)' : ''}
+                  </label>
+                  <input type="number" min={1} value={qtyInput} disabled={!rulesLoaded && isOptionOrder} onChange={(e) => setQtyInput(e.target.value)} className="w-full h-9 px-2 rounded-lg bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] font-mono-num disabled:opacity-50" />
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
                   <div>
@@ -1147,8 +1176,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
 
               {orderError && <div className="text-[11px] text-rose-600 dark:text-rose-300">{orderError}</div>}
 
-              <button type="submit" className={`w-full h-10 rounded-lg font-bold text-white cursor-pointer ${orderSide === 'BUY' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-rose-600 hover:bg-rose-500'}`}>
-                Place {orderType} {orderSide} Paper Order
+              <button type="submit" disabled={!rulesLoaded} className={`w-full h-10 rounded-lg font-bold text-white cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${orderSide === 'BUY' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-rose-600 hover:bg-rose-500'}`}>
+                {rulesLoaded ? `Place ${orderType} ${orderSide} Paper Order` : 'Market rules not loaded — disabled'}
               </button>
             </form>
           )}
@@ -1205,6 +1234,11 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                       <tr key={pos.id}>
                         <td className="px-3 py-2 font-semibold text-slate-900 dark:text-slate-100">
                           {pos.contractSymbol || pos.symbol}
+                          {serverSafetyStatus.missingBracketIds.includes(pos.id) && (
+                            <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-600 dark:text-rose-300 text-[9px] font-bold">
+                              NO BRACKET
+                            </span>
+                          )}
                           <div className="text-[10px] font-sans font-normal text-slate-500">
                             {pos.strategy}
                             {isStale ? ' · STALE (no fresh quote)' : ''}

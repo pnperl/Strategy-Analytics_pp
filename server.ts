@@ -16,10 +16,17 @@ import {
 } from './server/auth.ts';
 import {
   clearMarketRulesOverride,
+  initMarketRulesStorage,
   loadDefaultMarketRules,
   loadEffectiveMarketRules,
   saveMarketRulesOverride,
 } from './server/marketRules.ts';
+import {
+  getConfigAuditStatus,
+  runConfigAudit,
+  startConfigAuditLoop,
+} from './server/configAudit.ts';
+import { getStorageStatus } from './server/storage.ts';
 import {
   generateMarketScan,
   generateTradePlan,
@@ -29,6 +36,7 @@ import {
 } from './server/aiAdvisor.ts';
 import {
   getSafetyNetStatus,
+  initBracketSafetyStorage,
   startBracketSafetyLoop,
   syncTrackedPositions,
   type TrackedPosition,
@@ -1415,12 +1423,12 @@ app.post('/api/ai/market-scan', aiRateLimit, requireAuth, async (req: Request, r
 });
 
 // --- Server-Side Bracket Safety Net (scoped per authenticated user) ---
-app.post('/api/paper/sync', paperRateLimit, requireAuth, (req: Request, res: Response) => {
+app.post('/api/paper/sync', paperRateLimit, requireAuth, async (req: Request, res: Response) => {
   const userId = req.auth!.userId;
   const positions = Array.isArray(req.body?.positions)
     ? (req.body.positions as TrackedPosition[])
     : [];
-  const synced = syncTrackedPositions(userId, positions);
+  const synced = await syncTrackedPositions(userId, positions);
   res.json(synced);
 });
 
@@ -1429,9 +1437,15 @@ app.get('/api/paper/status', paperRateLimit, requireAuth, (req: Request, res: Re
 });
 
 // --- Editable Dated Market Rules Config (Prompt 7) ---
+app.get('/api/config/audit', (_req: Request, res: Response) => {
+  res.json({ ok: true, audit: getConfigAuditStatus(), storage: getStorageStatus() });
+});
+
 app.get('/api/config/rules', (_req: Request, res: Response) => {
   try {
     const loaded = loadEffectiveMarketRules();
+    const storage = getStorageStatus();
+    const audit = getConfigAuditStatus();
     res.json({
       ok: true,
       rules: loaded.rules,
@@ -1439,20 +1453,25 @@ app.get('/api/config/rules', (_req: Request, res: Response) => {
       hasOverride: loaded.hasOverride,
       overridePath: loaded.overridePath,
       staleness: loaded.staleness,
-      persistenceNotice: 'Hosting storage may reset; export and commit config/market-rules.json to keep changes.',
+      storage,
+      audit,
+      persistenceNotice:
+        storage.warning || 'Hosted database configured; overrides persist across restarts.',
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to load market rules.' });
   }
 });
 
-app.post('/api/config/rules', adminRateLimit, requireAdminToken, (req: Request, res: Response) => {
-  const saved = saveMarketRulesOverride(req.body);
+app.post('/api/config/rules', adminRateLimit, requireAdminToken, async (req: Request, res: Response) => {
+  const saved = await saveMarketRulesOverride(req.body);
   if (!saved.ok) {
     res.status(400).json({ ok: false, error: saved.error });
     return;
   }
   const loaded = loadEffectiveMarketRules();
+  const storage = getStorageStatus();
+  const audit = runConfigAudit();
   res.json({
     ok: true,
     rules: loaded.rules,
@@ -1460,13 +1479,18 @@ app.post('/api/config/rules', adminRateLimit, requireAdminToken, (req: Request, 
     hasOverride: loaded.hasOverride,
     overridePath: loaded.overridePath,
     staleness: loaded.staleness,
-    persistenceNotice: 'Hosting storage may reset; export and commit config/market-rules.json to keep changes.',
+    storage,
+    audit,
+    persistenceNotice:
+      storage.warning || 'Hosted database configured; overrides persist across restarts.',
   });
 });
 
-app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, (_req: Request, res: Response) => {
-  clearMarketRulesOverride();
+app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, async (_req: Request, res: Response) => {
+  await clearMarketRulesOverride();
   const loaded = loadEffectiveMarketRules();
+  const storage = getStorageStatus();
+  const audit = runConfigAudit();
   res.json({
     ok: true,
     rules: loaded.rules,
@@ -1474,6 +1498,8 @@ app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, (_re
     hasOverride: loaded.hasOverride,
     overridePath: loaded.overridePath,
     staleness: loaded.staleness,
+    storage,
+    audit,
   });
 });
 
@@ -1492,7 +1518,7 @@ app.get('/api/calendar', async (req: Request, res: Response) => {
   const force = req.query.force === '1' || req.query.force === 'true';
   try {
     const payload = await getLiveCalendar(force);
-    res.json(payload);
+    res.json({ ...payload, audit: getConfigAuditStatus() });
   } catch {
     res.status(502).json({ ok: false, events: [], policyUpdates: [], sourceLabel: 'Unavailable' });
   }
@@ -1751,6 +1777,15 @@ startAlternateTickPoller(15_000);
 startNewsCalendarPoller();
 
 async function start() {
+  await initMarketRulesStorage();
+  await initBracketSafetyStorage();
+  startConfigAuditLoop();
+  const st = getStorageStatus();
+  if (st.isTemporary) {
+    console.warn(`[TradeDesk Storage] ${st.warning} (${st.description}).`);
+  } else {
+    console.log(`[TradeDesk Storage] ${st.description} active.`);
+  }
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

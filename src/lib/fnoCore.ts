@@ -15,7 +15,7 @@ export interface FnoSymbolSpec {
   exchange: 'NSE' | 'BSE' | 'MCX';
   segment: MarketSegment;
   marketGroup: 'INDEX' | 'MCX';
-  lotSize: number;
+  lotSize: number | null; // populated exclusively from /api/config/rules; never hardcoded
   strikeStep: number;
   tickSize: number;
   defaultSpot: number;
@@ -40,7 +40,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'NSE',
     segment: 'INDEX',
     marketGroup: 'INDEX',
-    lotSize: 65,
+    lotSize: null,
     strikeStep: 50,
     tickSize: 0.05,
     defaultSpot: 25560,
@@ -59,7 +59,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'NSE',
     segment: 'INDEX',
     marketGroup: 'INDEX',
-    lotSize: 30,
+    lotSize: null,
     strikeStep: 100,
     tickSize: 0.05,
     defaultSpot: 62900,
@@ -78,7 +78,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'NSE',
     segment: 'INDEX',
     marketGroup: 'INDEX',
-    lotSize: 60,
+    lotSize: null,
     strikeStep: 50,
     tickSize: 0.05,
     defaultSpot: 28440,
@@ -97,7 +97,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'BSE',
     segment: 'INDEX',
     marketGroup: 'INDEX',
-    lotSize: 20,
+    lotSize: null,
     strikeStep: 100,
     tickSize: 0.05,
     defaultSpot: 83280,
@@ -117,7 +117,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
     marketGroup: 'MCX',
-    lotSize: 100,
+    lotSize: null,
     strikeStep: 50,
     tickSize: 1,
     defaultSpot: 7550,
@@ -138,7 +138,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
     marketGroup: 'MCX',
-    lotSize: 10,
+    lotSize: null,
     strikeStep: 50,
     tickSize: 1,
     defaultSpot: 7550,
@@ -159,7 +159,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
     marketGroup: 'MCX',
-    lotSize: 1250,
+    lotSize: null,
     strikeStep: 5,
     tickSize: 0.1,
     defaultSpot: 324,
@@ -180,7 +180,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_ENERGY',
     marketGroup: 'MCX',
-    lotSize: 250,
+    lotSize: null,
     strikeStep: 5,
     tickSize: 0.1,
     defaultSpot: 324,
@@ -202,7 +202,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_BULLION',
     marketGroup: 'MCX',
-    lotSize: 100,
+    lotSize: null,
     strikeStep: 500,
     tickSize: 1,
     defaultSpot: 124660,
@@ -223,7 +223,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_BULLION',
     marketGroup: 'MCX',
-    lotSize: 10,
+    lotSize: null,
     strikeStep: 500,
     tickSize: 1,
     defaultSpot: 123945,
@@ -244,7 +244,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_BULLION',
     marketGroup: 'MCX',
-    lotSize: 30,
+    lotSize: null,
     strikeStep: 1000,
     tickSize: 1,
     defaultSpot: 148800,
@@ -265,7 +265,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_BULLION',
     marketGroup: 'MCX',
-    lotSize: 5,
+    lotSize: null,
     strikeStep: 1000,
     tickSize: 1,
     defaultSpot: 150350,
@@ -287,7 +287,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_METAL',
     marketGroup: 'MCX',
-    lotSize: 2500,
+    lotSize: null,
     strikeStep: 10,
     tickSize: 0.05,
     defaultSpot: 1150,
@@ -308,7 +308,7 @@ export const FNO_SYMBOLS: FnoSymbolSpec[] = [
     exchange: 'MCX',
     segment: 'MCX_METAL',
     marketGroup: 'MCX',
-    lotSize: 5000,
+    lotSize: null,
     strikeStep: 5,
     tickSize: 0.05,
     defaultSpot: 355,
@@ -349,33 +349,31 @@ export function setRuntimeMarketRules(rules: MinimalMarketRules | null): void {
   runtimeMarketRules = rules;
 }
 
-// Date-dependent lot sizes driven by config/market-rules.json when loaded.
-// Fallback preserves SENSEX: 20 through Dec-2026 expiry (<= 2026-12-31), 25 from 2027-01-01.
-export function getEffectiveLotSize(id: string, tradeDateIso?: string): number {
+// Date-dependent lot sizes sourced strictly from /api/config/rules (config/market-rules.json).
+// Returns null when market rules have not been loaded or do not define the symbol.
+export function getEffectiveLotSize(id: string, tradeDateIso?: string): number | null {
   const upper = String(id || '').toUpperCase();
   const dateStr = (tradeDateIso || new Date().toISOString().slice(0, 10)).slice(0, 10);
-  if (runtimeMarketRules?.groups) {
-    const idxRows = runtimeMarketRules.groups.indexLots || [];
-    let best: MinimalMarketRuleRow | null = null;
-    for (const r of idxRows) {
-      if (r.key.toUpperCase() === upper && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
-        best = r;
-      }
+  if (!runtimeMarketRules?.groups) return null;
+
+  const idxRows = runtimeMarketRules.groups.indexLots || [];
+  let best: MinimalMarketRuleRow | null = null;
+  for (const r of idxRows) {
+    if (r.key.toUpperCase() === upper && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+      best = r;
     }
-    if (best) return best.value;
-    const mcxRows = runtimeMarketRules.groups.mcxContracts || [];
-    for (const r of mcxRows) {
-      if (r.key.toUpperCase() === `${upper}.LOT` && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
-        best = r;
-      }
+  }
+  if (best && Number.isFinite(best.value) && best.value > 0) return best.value;
+
+  const mcxRows = runtimeMarketRules.groups.mcxContracts || [];
+  for (const r of mcxRows) {
+    if (r.key.toUpperCase() === `${upper}.LOT` && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+      best = r;
     }
-    if (best) return best.value;
   }
-  if (upper === 'SENSEX') {
-    return dateStr >= '2027-01-01' ? 25 : 20;
-  }
-  const spec = FNO_SYMBOL_MAP[upper];
-  return spec ? spec.lotSize : 1;
+  if (best && Number.isFinite(best.value) && best.value > 0) return best.value;
+
+  return null;
 }
 
 // ============================================================ Compact Indian Number Formatting

@@ -29,7 +29,12 @@ import { FeedMode, LiveFeedModal } from './components/LiveFeedModal';
 import { PaperTraderView } from './components/PaperTraderView';
 import { MarketRulesView } from './components/MarketRulesView';
 import { PositionSizeModal } from './components/PositionSizeModal';
-import { fetchAndApplyMarketRules } from './lib/marketRulesClient';
+import {
+  fetchAndApplyMarketRules,
+  getMarketRulesState,
+  subscribeMarketRules,
+  type MarketRulesRuntimeState,
+} from './lib/marketRulesClient';
 import { DataQualityBadge, deriveDataQualityLevel } from './components/DataQualityBadge';
 import { FnoHubView } from './components/fno/FnoHubView';
 import { PositionRail } from './components/fno/PositionRail';
@@ -193,6 +198,7 @@ export default function App() {
   const [feedError, setFeedError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [quoteTickVersion, setQuoteTickVersion] = useState(0);
+  const [rulesRuntime, setRulesRuntime] = useState<MarketRulesRuntimeState>(() => getMarketRulesState());
 
   const syncTickersFromEngine = useCallback(() => {
     const TD = window.TD;
@@ -433,9 +439,11 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
 
-  // Load dated market rules once on startup
+  // Load dated market rules once on startup and react to state changes
   useEffect(() => {
+    const unsub = subscribeMarketRules(setRulesRuntime);
     fetchAndApplyMarketRules().catch(() => {});
+    return unsub;
   }, []);
 
   // Poll live GIFT NIFTY quote every 30s when tab is visible
@@ -1067,6 +1075,27 @@ export default function App() {
               >
                 Retry
               </button>
+            </div>
+          )}
+
+          {/* Market Rules Not Loaded Red Banner */}
+          {rulesRuntime.status === 'error' && (
+            <div className="max-w-[1540px] mx-auto mb-3 rounded-lg border border-rose-500/60 bg-rose-600/15 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+              <span>Market rules not loaded — paper order entry and F&amp;O quantity calculations are disabled. ({rulesRuntime.error || 'Unable to reach /api/config/rules'})</span>
+              <button
+                type="button"
+                onClick={() => { void fetchAndApplyMarketRules(); }}
+                className="px-3 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Stale Config Warning Banner (>90 days) */}
+          {rulesRuntime.loaded && rulesRuntime.warnings.some((w) => w.type === 'stale_verified') && (
+            <div className="max-w-[1540px] mx-auto mb-3 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
+              Config audit warning: {rulesRuntime.warnings.filter((w) => w.type === 'stale_verified').length} rule/calendar value(s) have not been verified in over 90 days. Review on the Market Rules page.
             </div>
           )}
 

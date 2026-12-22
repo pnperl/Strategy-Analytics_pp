@@ -405,15 +405,19 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
       window.TD?.util?.toast?.(tradeDisabledReason, 'amber');
       return;
     }
+    if (!chain.spec.lotSize || chain.spec.lotSize <= 0) {
+      window.TD?.util?.toast?.('Market rules not loaded — lot size unavailable.', 'amber');
+      return;
+    }
     const slPct = account.algo.maxSlPct;
     const tgPct = Math.max(account.algo.targetPct, Number((slPct * 1.6).toFixed(1)));
     setOrderDraft({
       symbol: spec.id,
       contractSymbol: leg.contractSymbol,
       side,
-      qty: spec.lotSize * account.algo.lotsPerTrade,
+      qty: chain.spec.lotSize * account.algo.lotsPerTrade,
       lots: account.algo.lotsPerTrade,
-      lotSize: spec.lotSize,
+      lotSize: chain.spec.lotSize,
       isOption: true,
       optionType: leg.type,
       strike: leg.strike,
@@ -467,7 +471,7 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
             <span className={`w-2 h-2 rounded-full ${chainLoading ? 'bg-amber-400 animate-ping' : chain.source.includes('Groww') ? 'bg-emerald-500 td-pulse-dot' : 'bg-slate-400'}`} />
             <span>14 F&amp;O &amp; MCX Instruments</span>
             <span className="font-mono-num font-normal text-slate-500 dark:text-slate-400">
-              · {spec.id} ({spec.exchange}, lot {chain.spec.lotSize}) · {chain.source}
+              · {spec.id} ({spec.exchange}{chain.spec.lotSize ? `, lot ${chain.spec.lotSize}` : ', lot —'}) · {chain.source}
             </span>
           </div>
           <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>

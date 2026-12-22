@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { getStorageAdapter, getStorageStatus } from './storage';
 
 export interface MarketRuleRow {
   key: string;
@@ -26,9 +27,31 @@ export interface RuleStatusAnnotation {
 }
 
 const DEFAULT_RULES_PATH = path.resolve(process.cwd(), 'config/market-rules.json');
-const OVERRIDE_DIR = path.resolve(process.cwd(), 'data');
-const OVERRIDE_PATH = path.resolve(OVERRIDE_DIR, 'rules.override.json');
+const RULES_OVERRIDE_KEY = 'rules_override';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+let cachedOverride: MarketRulesConfig | null = null;
+let hasCachedOverride = false;
+
+export async function initMarketRulesStorage(): Promise<void> {
+  try {
+    const adapter = getStorageAdapter();
+    const raw = await adapter.get<unknown>(RULES_OVERRIDE_KEY);
+    if (raw) {
+      const val = validateMarketRules(raw);
+      if (val.ok) {
+        cachedOverride = val.data;
+        hasCachedOverride = true;
+        return;
+      }
+    }
+    cachedOverride = null;
+    hasCachedOverride = false;
+  } catch {
+    cachedOverride = null;
+    hasCachedOverride = false;
+  }
+}
 
 function isValidIsoDate(s: unknown): s is string {
   if (typeof s !== 'string' || !ISO_DATE_RE.test(s)) return false;
@@ -136,21 +159,8 @@ export function loadEffectiveMarketRules(): {
   staleness: Record<string, RuleStatusAnnotation>;
 } {
   const base = loadDefaultMarketRules();
-  let override: MarketRulesConfig | null = null;
-  let hasOverride = false;
-  try {
-    if (fs.existsSync(OVERRIDE_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(OVERRIDE_PATH, 'utf8'));
-      const val = validateMarketRules(parsed);
-      if (val.ok) {
-        override = val.data;
-        hasOverride = true;
-      }
-    }
-  } catch {
-    override = null;
-  }
-  const rules = mergeMarketRules(base, override);
+  const rules = mergeMarketRules(base, cachedOverride);
+  const storage = getStorageStatus();
   const today = new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
   const todayMs = Date.parse(`${today}T00:00:00Z`);
 
@@ -183,19 +193,27 @@ export function loadEffectiveMarketRules(): {
     }
   }
 
-  return { rules, hasOverride, overridePath: 'data/rules.override.json', staleness };
+  return {
+    rules,
+    hasOverride: hasCachedOverride,
+    overridePath: storage.mode === 'database' ? 'DATABASE_URL (tradedesk_kv:rules_override)' : `${storage.description} (rules_override)`,
+    staleness,
+  };
 }
 
-export function saveMarketRulesOverride(raw: unknown): { ok: true; rules: MarketRulesConfig } | { ok: false; error: string } {
+export async function saveMarketRulesOverride(raw: unknown): Promise<{ ok: true; rules: MarketRulesConfig } | { ok: false; error: string }> {
   const val = validateMarketRules(raw);
   if (!val.ok) return val;
-  fs.mkdirSync(OVERRIDE_DIR, { recursive: true });
-  fs.writeFileSync(OVERRIDE_PATH, JSON.stringify(val.data, null, 2), 'utf8');
+  await getStorageAdapter().set(RULES_OVERRIDE_KEY, val.data);
+  cachedOverride = val.data;
+  hasCachedOverride = true;
   return { ok: true, rules: mergeMarketRules(loadDefaultMarketRules(), val.data) };
 }
 
-export function clearMarketRulesOverride(): void {
-  if (fs.existsSync(OVERRIDE_PATH)) fs.unlinkSync(OVERRIDE_PATH);
+export async function clearMarketRulesOverride(): Promise<void> {
+  await getStorageAdapter().delete(RULES_OVERRIDE_KEY);
+  cachedOverride = null;
+  hasCachedOverride = false;
 }
 
 export function getRuleValue(

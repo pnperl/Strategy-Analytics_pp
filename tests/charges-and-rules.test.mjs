@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { loadTdEngine } from './engine-helpers.mjs';
 import {
   FNO_SYMBOL_MAP,
   getEffectiveLotSize,
+  setRuntimeMarketRules,
   pickSlightItmOption,
   evaluateEntryGuardrails,
 } from '../src/lib/fnoCore.ts';
@@ -92,10 +95,16 @@ test('4. Charges match hand-calculated examples before and after 2026-04-01 acro
   assert.ok(sExit.stt === 0 && sExit.stamp > 0);
 });
 
-test('Prompt 7: SENSEX effective lot size switches from 20 to 25 on 2027-01-01; MCX_ZINC has no fake ticker', () => {
-  assert.equal(getEffectiveLotSize('SENSEX', '2026-12-30'), 20);
-  assert.equal(getEffectiveLotSize('SENSEX', '2027-01-01'), 25);
-  assert.equal(FNO_SYMBOL_MAP.MCX_ZINC.yahooTicker, '');
+test('Prompt 7: SENSEX effective lot size switches from 20 to 25 on 2027-01-01 from market-rules.json; MCX_ZINC has no fake ticker', () => {
+  const rules = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), 'config/market-rules.json'), 'utf8'));
+  setRuntimeMarketRules(rules);
+  try {
+    assert.equal(getEffectiveLotSize('SENSEX', '2026-12-30'), 20);
+    assert.equal(getEffectiveLotSize('SENSEX', '2027-01-01'), 25);
+    assert.equal(FNO_SYMBOL_MAP.MCX_ZINC.yahooTicker, '');
+  } finally {
+    setRuntimeMarketRules(null);
+  }
 });
 
 test('Algo strike selection falls back to OI when feed omits volume (Groww MCX) and never emits CLEAR: undefined', () => {
