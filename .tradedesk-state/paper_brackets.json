@@ -155,25 +155,7 @@
       "updatedAt": "2026-12-23T04:11:09.037Z"
     },
     "d_5ce6c6f41fc952c42aeb": {
-      "trackedPositions": [
-        {
-          "id": "mxzqq5qx_bwf59",
-          "symbol": "MCX_SILVERM",
-          "contractSymbol": "MCX_SILVERM28DEC26148000PE",
-          "side": "BUY",
-          "qty": 10,
-          "entryPrice": 2909,
-          "sl": 2559.92,
-          "target": 3723.52,
-          "openedAt": "2026-12-23T06:17:13.881Z",
-          "isOption": true,
-          "optionType": "PE",
-          "strike": 148000,
-          "expiryIso": "2026-12-28",
-          "maxHoldMin": 90,
-          "dteAtEntry": 5.15
-        }
-      ],
+      "trackedPositions": [],
       "pendingTriggers": [],
       "closedPositionIds": [
         "mxzm0r9b_40f6q",
@@ -181,7 +163,7 @@
       ],
       "stalePositionIds": [],
       "missingBracketIds": [],
-      "updatedAt": "2026-12-23T07:14:16.663Z"
+      "updatedAt": "2026-12-23T08:35:02.137Z"
     },
     "d_3219d5f11d23dea11d1f": {
       "trackedPositions": [],
@@ -198,7 +180,20 @@
       "stalePositionIds": [],
       "missingBracketIds": [],
       "updatedAt": "2026-12-23T04:04:01.131Z"
+    },
+    "algo-engine-test-1798014879043-8283": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "pos-sl-1798014879043-8283",
+        "pos-tg-1798014879043-8283",
+        "pos-ts-exit-1798014879043-8283",
+        "pos-ts-hold-1798014879043-8283"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T08:34:39.087Z"
     }
   },
-  "lastCheckAt": "2026-12-23T07:14:08.668Z"
+  "lastCheckAt": "2026-12-23T08:35:00.255Z"
 }

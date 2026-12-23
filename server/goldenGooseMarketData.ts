@@ -1,4 +1,5 @@
 import type { DailySpotBar, GoldenGooseRange } from '../src/lib/goldenGooseTypes';
+import { fetchKiteCliDailyBars } from './kiteCliAdapter';
 
 const ALLOWED_SPOT_SYMBOLS = new Set(['^NSEI', '^NSEBANK', '^BSESN', 'NIFTY_FIN_SERVICE.NS']);
 const ALLOWED_RANGES = new Set<GoldenGooseRange>(['1y', '2y', '5y', '10y']);
@@ -113,31 +114,50 @@ export async function fetchGoldenGooseMarketData(params: {
   }
 
   try {
-    const [spotSettled, vixSettled] = await Promise.allSettled([
-      fetchYahooDaily(symbol, range),
-      fetchYahooDaily(vixSymbol, range),
+    // Primary: Zerodha Kite CLI (only when installed & logged in locally); instant fallback to Yahoo Finance
+    const [kiteSpot, kiteVix] = await Promise.all([
+      fetchKiteCliDailyBars(symbol, range),
+      fetchKiteCliDailyBars(vixSymbol, range),
     ]);
 
-    if (spotSettled.status !== 'fulfilled' || !spotSettled.value.length) {
-      throw new Error(
-        spotSettled.status === 'rejected'
-          ? String(spotSettled.reason?.message || spotSettled.reason)
-          : `No daily bars returned for ${symbol}`
-      );
+    let spotRows = kiteSpot;
+    let spotSource = kiteSpot?.length ? `Zerodha Kite CLI (${symbol}, ${kiteSpot.length}d)` : '';
+    let vixRows = kiteVix;
+    let vixSource = kiteVix?.length ? `Zerodha Kite CLI (${vixSymbol}, ${kiteVix.length}d)` : '';
+
+    if (!spotRows?.length || !vixRows?.length) {
+      const [spotSettled, vixSettled] = await Promise.allSettled([
+        spotRows?.length ? Promise.resolve(spotRows) : fetchYahooDaily(symbol, range),
+        vixRows?.length ? Promise.resolve(vixRows) : fetchYahooDaily(vixSymbol, range),
+      ]);
+      if (!spotRows?.length) {
+        if (spotSettled.status !== 'fulfilled' || !spotSettled.value.length) {
+          throw new Error(
+            spotSettled.status === 'rejected'
+              ? String(spotSettled.reason?.message || spotSettled.reason)
+              : `No daily bars returned for ${symbol}`
+          );
+        }
+        spotRows = spotSettled.value;
+        spotSource = `Yahoo (${symbol}, ${spotRows.length}d)`;
+      }
+      if (!vixRows?.length && vixSettled.status === 'fulfilled' && vixSettled.value.length) {
+        vixRows = vixSettled.value;
+        vixSource = `Yahoo (${vixSymbol}, ${vixRows.length}d)`;
+      }
     }
 
     const vixMap = new Map<string, number>();
-    let vixSource = 'Unavailable';
-    if (vixSettled.status === 'fulfilled' && vixSettled.value.length) {
-      vixSource = `Yahoo (${vixSymbol}, ${vixSettled.value.length}d)`;
-      for (const vb of vixSettled.value) {
+    if (!vixSource) vixSource = 'Unavailable';
+    if (vixRows?.length) {
+      for (const vb of vixRows) {
         vixMap.set(vb.date, vb.close);
       }
     }
 
     let lastVix: number | null = null;
     let vixMissingCount = 0;
-    const bars: DailySpotBar[] = spotSettled.value.map((sb) => {
+    const bars: DailySpotBar[] = spotRows!.map((sb) => {
       const exactVix = vixMap.get(sb.date);
       if (exactVix != null && Number.isFinite(exactVix)) {
         lastVix = exactVix;
@@ -153,7 +173,7 @@ export async function fetchGoldenGooseMarketData(params: {
       vixSymbol,
       range,
       bars,
-      spotSource: `Yahoo (${symbol}, ${bars.length}d)`,
+      spotSource,
       vixSource,
       vixMissingCount,
       updatedAt: new Date().toISOString(),

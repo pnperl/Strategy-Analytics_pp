@@ -34,6 +34,7 @@ import {
   saveGoldenGooseConfig,
 } from './server/goldenGooseConfig.ts';
 import { fetchGoldenGooseMarketData } from './server/goldenGooseMarketData.ts';
+import { probeKiteCli } from './server/kiteCliAdapter.ts';
 import {
   generateMarketScan,
   generateTradePlan,
@@ -1667,6 +1668,12 @@ app.get('/api/golden-goose/market-data', paperRateLimit, async (req: Request, re
   const forceFresh = req.query.force === '1' || req.query.force === 'true';
   const data = await fetchGoldenGooseMarketData({ symbol, range, forceFresh });
   res.status(data.ok ? 200 : 502).json(data);
+});
+
+app.get('/api/live/kite-status', paperRateLimit, async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const status = await probeKiteCli(force);
+  res.json({ ok: true, ...status });
 });
 
 // --- Live Rate-Limited News & Economic Calendar ---

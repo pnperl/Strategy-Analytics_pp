@@ -1,5 +1,6 @@
-// Server-side Groww live market data feed (no API key required) with Yahoo Finance fallback
-// and strict SSRF-safe symbol allowlisting.
+// Server-side Zerodha Kite CLI (when installed & logged in) -> Groww Live -> Yahoo Finance fallback
+// with strict SSRF-safe symbol allowlisting.
+import { fetchKiteCliCandles } from './kiteCliAdapter';
 
 export type FeedMode = 'groww' | 'yahoo' | 'sample';
 export type AllowedSymbolId =
@@ -1510,7 +1511,11 @@ export async function getCandles(
     underlyingBars = cachedBars.data;
     sourceLabel = spec.marketGroup === 'INDEX' && mode === 'groww' ? 'Groww Live' : 'Yahoo Futures (Rescaled)';
   } else if (spec.marketGroup === 'INDEX') {
-    if (mode === 'groww') {
+    const kiteBars = await fetchKiteCliCandles(spec.id, intervalMin);
+    if (kiteBars && kiteBars.length >= 2) {
+      underlyingBars = normalizeCandles(kiteBars, intervalMin).slice(-240);
+      sourceLabel = 'Zerodha Kite CLI';
+    } else if (mode === 'groww') {
       try {
         underlyingBars = await fetchGrowwIndexCandles(spec, intervalMin);
         sourceLabel = 'Groww Live';
