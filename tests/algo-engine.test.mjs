@@ -349,7 +349,7 @@ test('90m same-side and 35m cross-direction chop cooldowns', () => {
   assert.equal(crossPassed.blockedReason, null);
 });
 
-test('gold+silver combined max 1 cap, 2-loss IST day limit, and 3% daily loss limit', () => {
+test('gold+silver combined max 1 cap and 3% daily loss limit (no 2-loss IST day limit)', () => {
   const nowMs = Date.parse('2026-12-22T06:00:00.000Z');
   // MCX_GOLDM open blocks MCX_SILVERM
   const bullionRes = checkCooldownsAndGuards(
@@ -377,7 +377,7 @@ test('gold+silver combined max 1 cap, 2-loss IST day limit, and 3% daily loss li
   );
   assert.ok(bullionRes.blockedReason?.includes('gold/silver cap'));
 
-  // 2 losing trades in same IST day blocks new entries
+  // 2 losing trades in same IST day no longer blocks new entries
   const twoLossRes = checkCooldownsAndGuards(
     baseGuardParams({
       nowMs,
@@ -404,7 +404,7 @@ test('gold+silver combined max 1 cap, 2-loss IST day limit, and 3% daily loss li
       ],
     })
   );
-  assert.ok(twoLossRes.blockedReason?.includes('2 losing trades today'));
+  assert.equal(twoLossRes.blockedReason, null);
 
   // 3% daily loss limit blocks entry
   const dailyLossRes = checkCooldownsAndGuards(

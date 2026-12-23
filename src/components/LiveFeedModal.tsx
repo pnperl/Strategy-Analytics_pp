@@ -1,5 +1,16 @@
-import { useState } from 'react';
-import { CheckCircle2, FlaskConical, Radio, RefreshCw, Server, WifiOff, X } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { Check, CheckCircle2, Copy, FlaskConical, Radio, RefreshCw, Server, Terminal, WifiOff, X } from 'lucide-react';
+
+interface KiteStatusPayload {
+  ok?: boolean;
+  enabled: boolean;
+  available: boolean;
+  authenticated: boolean;
+  active: boolean;
+  bin: string;
+  reason: string;
+  checkedAt: string | null;
+}
 
 export type FeedMode = 'yahoo' | 'groww' | 'flattrade' | 'sample' | 'eod';
 
@@ -32,6 +43,28 @@ export function LiveFeedModal({
   const [adminToken, setAdminToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [kiteStatus, setKiteStatus] = useState<KiteStatusPayload | null>(null);
+  const [checkingKite, setCheckingKite] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const checkKiteStatus = useCallback(async (force = false) => {
+    setCheckingKite(true);
+    try {
+      const resp = await fetch(`/api/live/kite-status${force ? '?force=1' : ''}`, { cache: 'no-store' });
+      if (resp.ok) {
+        const data = (await resp.json()) as KiteStatusPayload;
+        setKiteStatus(data);
+      }
+    } catch {
+      // ignore fetch errors silently
+    } finally {
+      setCheckingKite(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) void checkKiteStatus(false);
+  }, [open, checkKiteStatus]);
 
   if (!open) return null;
 
@@ -91,7 +124,7 @@ export function LiveFeedModal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] rounded-xl max-w-2xl w-full p-5 space-y-4 shadow-2xl">
+      <div className="bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] rounded-xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-5 space-y-4 shadow-2xl">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 className="text-base font-bold text-slate-900 dark:text-slate-50 flex items-center gap-2">
@@ -99,7 +132,7 @@ export function LiveFeedModal({
               Market Data Modes (Read-Only)
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Choose between Flattrade API v2 Live, Groww Alternate Live, Yahoo Live fallback, or Sample Simulation mode.
+              Choose between Flattrade Live, Groww Alternate, Yahoo Live, or Sample mode — plus automatic Zerodha Kite CLI priority when running locally.
             </p>
           </div>
           <button
@@ -239,6 +272,70 @@ export function LiveFeedModal({
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
             Saving the feed URL requires the server&apos;s <span className="font-mono-num">ADMIN_TOKEN</span> (kept in memory only).
           </p>
+        </div>
+
+        {/* Zerodha Kite CLI Local Status & Login Guide */}
+        <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] p-3.5 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Terminal className="w-4 h-4 text-amber-500 shrink-0" />
+              <span className="font-bold text-slate-900 dark:text-slate-100">Zerodha (Kite CLI — Local Primary)</span>
+              {kiteStatus && (
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold ${
+                    kiteStatus.active
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                      : kiteStatus.available
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300'
+                        : 'bg-slate-200/70 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {kiteStatus.active
+                    ? 'CONNECTED'
+                    : !kiteStatus.enabled
+                      ? 'DISABLED'
+                      : kiteStatus.available
+                        ? 'NOT LOGGED IN'
+                        : 'NOT INSTALLED'}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={checkingKite}
+              onClick={() => void checkKiteStatus(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${checkingKite ? 'animate-spin' : ''}`} />
+              Check Status
+            </button>
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-slate-300">
+            {kiteStatus ? kiteStatus.reason : 'Probing local Kite CLI binary…'}
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Used automatically as the primary source for <span className="font-mono-num">NIFTY</span>, <span className="font-mono-num">BANKNIFTY</span>, <span className="font-mono-num">FINNIFTY</span>, <span className="font-mono-num">SENSEX</span>, and <span className="font-mono-num">INDIA VIX</span> candles (including Golden Goose daily bars), with automatic fallback to Groww / Yahoo. Live option chains stay on Groww.
+          </p>
+          {!kiteStatus?.active && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] px-2.5 py-2">
+              <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                Log in from your local terminal / Termux (password &amp; 2FA never enter this browser):{' '}
+                <code className="font-mono-num font-semibold text-amber-700 dark:text-amber-300">kite auth login</code>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText('kite auth login').catch(() => {});
+                  setCopiedCmd(true);
+                  window.setTimeout(() => setCopiedCmd(false), 1800);
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[10px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer shrink-0"
+              >
+                {copiedCmd ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                {copiedCmd ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          )}
         </div>
 
         {(feedback || lastError) && (

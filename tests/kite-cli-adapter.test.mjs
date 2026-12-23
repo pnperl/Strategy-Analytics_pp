@@ -5,6 +5,7 @@ import {
   parseKiteCandlesJson,
   probeKiteCli,
   resolveKiteInstrument,
+  resolveKiteToken,
 } from '../server/kiteCliAdapter.ts';
 
 test('Kite CLI adapter maps allowlisted Indian instruments and rejects global/unknown tickers', () => {
@@ -15,6 +16,12 @@ test('Kite CLI adapter maps allowlisted Indian instruments and rejects global/un
   assert.equal(resolveKiteInstrument('^INDIAVIX'), 'NSE:INDIA VIX');
   assert.equal(resolveKiteInstrument('AAPL'), null);
   assert.equal(resolveKiteInstrument('^GSPC'), null);
+  assert.equal(resolveKiteToken('NIFTY'), '256265');
+  assert.equal(resolveKiteToken('^NSEBANK'), '260105');
+  assert.equal(resolveKiteToken('FINNIFTY'), '257801');
+  assert.equal(resolveKiteToken('SENSEX'), '265');
+  assert.equal(resolveKiteToken('^INDIAVIX'), '264969');
+  assert.equal(resolveKiteToken('AAPL'), null);
 });
 
 test('Kite CLI candle parser normalizes array and object JSON formats', () => {

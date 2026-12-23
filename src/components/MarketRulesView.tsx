@@ -15,7 +15,7 @@ import {
   applyMarketRulesToRuntime,
   fetchAndApplyMarketRules,
 } from '../lib/marketRulesClient';
-import { exportJson } from '../lib/exportUtils';
+import { exportCsv, exportJson } from '../lib/exportUtils';
 
 const GROUP_LABELS: Record<string, string> = {
   indexLots: 'Index Lot Sizes',
@@ -223,6 +223,33 @@ export const MarketRulesView: React.FC = () => {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!draft}
+            onClick={() => {
+              if (!draft) return;
+              const allRows = Object.entries(draft.groups).flatMap(([group, list]) =>
+                list.map((r) => [
+                  group,
+                  r.key,
+                  r.label,
+                  r.value,
+                  r.unit || '',
+                  r.effectiveFrom,
+                  r.source,
+                  r.lastVerified,
+                  r.reviewTrigger ? 'true' : 'false',
+                ])
+              );
+              exportCsv('market-rules.csv', [
+                ['Group', 'Key', 'Label', 'Value', 'Unit', 'EffectiveFrom', 'Source', 'LastVerified', 'ReviewTrigger'],
+                ...allRows,
+              ]);
+            }}
+            className="h-8 px-3 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#131c2e] text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
+          >
+            <Download className="w-3.5 h-3.5" /> Export CSV
+          </button>
           <button
             type="button"
             onClick={() => draft && exportJson('market-rules.json', draft)}

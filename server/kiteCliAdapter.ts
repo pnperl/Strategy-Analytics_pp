@@ -24,6 +24,15 @@ const KITE_INSTRUMENT_MAP: Record<string, string> = {
   '^INDIAVIX': 'NSE:INDIA VIX',
 };
 
+// Official numeric instrument tokens required by `kite historical <token>`
+const KITE_TOKEN_MAP: Record<string, string> = {
+  'NSE:NIFTY 50': '256265',
+  'NSE:NIFTY BANK': '260105',
+  'NSE:NIFTY FIN SERVICE': '257801',
+  'BSE:SENSEX': '265',
+  'NSE:INDIA VIX': '264969',
+};
+
 export interface KiteCliStatus {
   enabled: boolean;
   available: boolean;
@@ -55,6 +64,11 @@ function resolveKiteBin(): string {
 export function resolveKiteInstrument(symbol: string): string | null {
   const key = String(symbol || '').trim();
   return KITE_INSTRUMENT_MAP[key] || KITE_INSTRUMENT_MAP[key.toUpperCase()] || null;
+}
+
+export function resolveKiteToken(symbol: string): string | null {
+  const inst = resolveKiteInstrument(symbol);
+  return inst ? KITE_TOKEN_MAP[inst] || null : null;
 }
 
 export function getKiteCliStatus(): KiteCliStatus {
@@ -148,24 +162,24 @@ export async function probeKiteCli(forceFresh = false): Promise<KiteCliStatus> {
   }
 
   try {
-    const { stdout } = await execFileAsync(bin, ['doctor', '--json'], {
+    const { stdout, stderr } = await execFileAsync(bin, ['--json', '--no-color', 'doctor'], {
       timeout: PROBE_TIMEOUT_MS,
       maxBuffer: 256 * 1024,
       windowsHide: true,
     });
-    const text = stdout.trim();
+    const text = `${stdout}\n${stderr}`.trim();
     let authed = true;
     let reason = 'Authenticated local Kite CLI ready';
     try {
-      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const parsed = JSON.parse(stdout.trim()) as Record<string, unknown>;
       if (parsed.authenticated === false || parsed.session_valid === false || parsed.ok === false) {
         authed = false;
         reason = String(parsed.error || parsed.message || 'Kite CLI not logged in (run `kite auth login`)');
       }
     } catch {
-      if (/not logged|login|expired|unauth/i.test(text)) {
+      if (/not logged|login|expired|unauth|no session|missing.*token/i.test(text)) {
         authed = false;
-        reason = 'Kite CLI session expired (run `kite auth login`)';
+        reason = 'Kite CLI not logged in or session expired (run `kite auth login`)';
       }
     }
     cachedStatus = {
@@ -178,13 +192,17 @@ export async function probeKiteCli(forceFresh = false): Promise<KiteCliStatus> {
       checkedAt: new Date(now).toISOString(),
     };
   } catch (err) {
-    const code = (err as { code?: string })?.code;
+    const e = err as { code?: string; stdout?: string; stderr?: string; message?: string };
+    const code = e?.code;
+    const combined = `${e?.stdout || ''} ${e?.stderr || ''} ${e?.message || ''}`;
     const msg =
       code === 'ENOENT'
         ? 'kite binary not installed in this environment — using Groww/Yahoo fallback'
-        : err instanceof Error
-          ? err.message.slice(0, 120)
-          : 'Kite CLI probe failed';
+        : /not logged|login|expired|unauth|no session|missing.*token|403/i.test(combined)
+          ? 'Kite CLI installed, not logged in — run `kite auth login` in terminal'
+          : err instanceof Error
+            ? err.message.slice(0, 120)
+            : 'Kite CLI probe failed';
     cachedStatus = {
       enabled: true,
       available: code !== 'ENOENT',
@@ -223,8 +241,8 @@ export async function fetchKiteCliCandles(
 ): Promise<CandleBar[] | null> {
   const status = await probeKiteCli();
   if (!status.active) return null;
-  const instrument = resolveKiteInstrument(symbol);
-  if (!instrument) return null;
+  const token = resolveKiteToken(symbol);
+  if (!token) return null;
 
   const intervalArg =
     intervalMinutes === 1 ? 'minute' : intervalMinutes === 60 ? '60minute' : `${intervalMinutes}minute`;
@@ -235,7 +253,7 @@ export async function fetchKiteCliCandles(
   try {
     const { stdout } = await execFileAsync(
       status.bin,
-      ['historical', instrument, '--interval', intervalArg, '--from', fromIso, '--to', toIso, '--json'],
+      ['historical', token, '--interval', intervalArg, '--from', fromIso, '--to', toIso, '--json', '--no-color'],
       {
         timeout: CMD_TIMEOUT_MS,
         maxBuffer: MAX_BUFFER_BYTES,
@@ -260,8 +278,8 @@ export async function fetchKiteCliDailyBars(
 ): Promise<Array<{ date: string; open: number; high: number; low: number; close: number }> | null> {
   const status = await probeKiteCli();
   if (!status.active) return null;
-  const instrument = resolveKiteInstrument(symbol);
-  if (!instrument) return null;
+  const token = resolveKiteToken(symbol);
+  if (!token) return null;
 
   const years = range === '10y' ? 10 : range === '5y' ? 5 : range === '2y' ? 2 : 1;
   const toIso = toIstDateIso(Date.now());
@@ -270,7 +288,7 @@ export async function fetchKiteCliDailyBars(
   try {
     const { stdout } = await execFileAsync(
       status.bin,
-      ['historical', instrument, '--interval', 'day', '--from', fromIso, '--to', toIso, '--json'],
+      ['historical', token, '--interval', 'day', '--from', fromIso, '--to', toIso, '--json', '--no-color'],
       {
         timeout: CMD_TIMEOUT_MS,
         maxBuffer: MAX_BUFFER_BYTES,

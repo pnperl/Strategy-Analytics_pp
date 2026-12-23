@@ -163,7 +163,7 @@
       ],
       "stalePositionIds": [],
       "missingBracketIds": [],
-      "updatedAt": "2026-12-23T08:35:02.137Z"
+      "updatedAt": "2026-12-23T09:21:54.314Z"
     },
     "d_3219d5f11d23dea11d1f": {
       "trackedPositions": [],
@@ -193,7 +193,15 @@
       "stalePositionIds": [],
       "missingBracketIds": [],
       "updatedAt": "2026-12-23T08:34:39.087Z"
+    },
+    "d_ec0e55bcd7202015fb38": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T09:11:02.002Z"
     }
   },
-  "lastCheckAt": "2026-12-23T08:35:00.255Z"
+  "lastCheckAt": "2026-12-23T09:21:52.364Z"
 }

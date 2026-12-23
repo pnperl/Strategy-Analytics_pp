@@ -32,7 +32,7 @@ import {
   type PaperOrderType,
   usePaper,
 } from '../context/PaperContext';
-import { exportJson } from '../lib/exportUtils';
+import { exportCsv, exportJson } from '../lib/exportUtils';
 import type { TDSearchResult } from '../types/tradedesk';
 
 function formatTime(iso: string): string {
@@ -48,21 +48,6 @@ function formatTime(iso: string): string {
   } catch {
     return iso;
   }
-}
-
-function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number>>) {
-  const esc = (v: string | number) => {
-    const s = String(v ?? '');
-    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  const csv = [headers.join(','), ...rows.map((r) => r.map(esc).join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
 }
 
 interface PaperTraderViewProps {
@@ -356,6 +341,104 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
 
   const losingTrades = useMemo(() => account.trades.filter((t) => t.pnl < 0), [account.trades]);
 
+  const dateTag = () => new Date().toISOString().slice(0, 10);
+
+  const exportTradesCsv = () => {
+    if (!account.trades.length) return;
+    exportCsv(`tradedesk_trades_${dateTag()}.csv`, [
+      ['Symbol', 'Contract', 'Side', 'Lots', 'Qty', 'Entry', 'Exit', 'EntrySpot', 'ExitSpot', 'SL', 'Target', 'ExitTrigger', 'EntryDelta', 'EntryIV', 'ExitIV', 'EntryBid', 'EntryAsk', 'EntryTrend', 'NearestS1', 'DistS1Pct', 'NearestR1', 'DistR1Pct', 'GrossPnL', 'Charges', 'NetPnL', 'PnLPct', 'Strategy', 'OpenedAt', 'ClosedAt'],
+      ...account.trades.map((t) => [
+        t.symbol, t.contractSymbol || '', t.side, t.lots ?? '', t.qty, t.entryPrice.toFixed(2), t.exitPrice.toFixed(2),
+        t.entrySpot ?? '', t.exitSpot ?? '', t.sl ?? '', t.target ?? '', t.exitTrigger || t.reason,
+        t.entryDelta ?? '', t.entryIv ?? '', t.exitIv ?? '', t.entryBid ?? '', t.entryAsk ?? '',
+        t.entryTrend || '', t.entryNearestSupport ?? '', t.entryNearestSupportDistPct ?? '',
+        t.entryNearestResistance ?? '', t.entryNearestResistanceDistPct ?? '',
+        (t.grossPnl ?? t.pnl).toFixed(2), (t.charges ?? 0).toFixed(2), t.pnl.toFixed(2), t.pnlPct.toFixed(2),
+        t.strategy, t.openedAt, t.closedAt,
+      ]),
+    ]);
+  };
+
+  const exportCycleLogsCsv = () => {
+    const logs = account.cycleLogs || [];
+    if (!logs.length) return;
+    exportCsv(`tradedesk_cycle_logs_${dateTag()}.csv`, [
+      [
+        'Time', 'Symbol', 'Spot', 'PCR', 'Expiry', 'DTE', 'Decision', 'Confidence',
+        'GuardrailReason', 'Model', 'TokenFree', 'DirectionNote', 'SessionIST', 'SessionLabel',
+        'Trend', 'DayPct', 'Move3hPct', 'Ema9', 'Ema21', 'EmaGapPct', 'Rsi14',
+        'Bias', 'Score', 'EngineConfPct', 'AiConfPct', 'MaxPain', 'S1', 'R1',
+        'CandidateContract', 'FeedSource', 'Synthetic', 'LogicSummary', 'Checklist',
+      ],
+      ...logs.map((c) => {
+        const d = c.details;
+        return [
+          c.time, c.symbol, c.spot, c.pcr, c.expiry, c.dte, c.decision, c.confidence,
+          c.guardrailReason, c.model, c.tokenFree ? 'true' : 'false', c.directionNote || '',
+          d?.istTime || '', d?.sessionLabel || d?.sessionPhase || '',
+          d?.trend || '', d?.dayPct ?? '', d?.move3hPct ?? '', d?.ema9 ?? '', d?.ema21 ?? '',
+          d?.emaGapPct ?? '', d?.rsi14 ?? '', d?.bias || '', d?.score ?? '',
+          d?.engineConfidencePct ?? '', d?.aiConfidencePct ?? '', d?.maxPain ?? '',
+          d?.s1 ?? '', d?.r1 ?? '', d?.candidateContract || '', d?.sourceLabel || '',
+          d?.synthetic != null ? String(d.synthetic) : '',
+          d?.logicSummary?.join(' | ') || '',
+          c.checklist?.map((it) => `[${it.status}] ${it.rule}: ${it.detail}`).join(' | ') || '',
+        ];
+      }),
+    ]);
+  };
+
+  const exportPositionsCsv = () => {
+    if (!account.positions.length) return;
+    exportCsv(`tradedesk_positions_${dateTag()}.csv`, [
+      ['Symbol', 'Contract', 'Side', 'Qty', 'Entry', 'LTP', 'MTM_PnL', 'SL', 'Target', 'Segment', 'Strategy', 'Stale', 'OpenedAt'],
+      ...account.positions.map((p) => {
+        const q = getPositionQuote(p);
+        const ltp = q.ltp;
+        const pnl = ltp !== null ? (p.side === 'BUY' ? (ltp - p.entryPrice) * p.qty : (p.entryPrice - ltp) * p.qty) : null;
+        return [
+          p.symbol, p.contractSymbol || '', p.side, p.qty, p.entryPrice.toFixed(2),
+          ltp !== null ? ltp.toFixed(2) : '', pnl !== null ? pnl.toFixed(2) : '',
+          p.sl ?? '', p.target ?? '', p.segment, p.strategy, q.stale || ltp === null ? 'true' : 'false', p.openedAt,
+        ];
+      }),
+    ]);
+  };
+
+  const exportPendingOrdersCsv = () => {
+    if (!account.pendingOrders.length) return;
+    exportCsv(`tradedesk_pending_orders_${dateTag()}.csv`, [
+      ['Symbol', 'Contract', 'Side', 'Qty', 'LimitPrice', 'SL', 'Target', 'Segment', 'CreatedAt'],
+      ...account.pendingOrders.map((o) => [
+        o.symbol, o.contractSymbol || '', o.side, o.qty, o.limitPrice.toFixed(2),
+        o.sl ?? '', o.target ?? '', o.segment, o.createdAt,
+      ]),
+    ]);
+  };
+
+  const exportLossDiagnosisCsv = () => {
+    if (!losingTrades.length) return;
+    exportCsv(`tradedesk_loss_diagnosis_${dateTag()}.csv`, [
+      ['ClosedAt', 'Symbol', 'Contract', 'Category', 'NetPnL', 'PnLPct', 'HoldMinutes', 'SpotDelta', 'ExitTrigger', 'Summary'],
+      ...losingTrades.map((t) => {
+        const diag = diagnoseLosingTrade(t);
+        return [
+          t.closedAt, t.symbol, t.contractSymbol || '', diag.category,
+          t.pnl.toFixed(2), t.pnlPct.toFixed(2), diag.holdMinutes, diag.spotDeltaText,
+          t.exitTrigger || t.reason, diag.summary,
+        ];
+      }),
+    ]);
+  };
+
+  const exportExecutionLogsCsv = () => {
+    if (!account.logs.length) return;
+    exportCsv(`tradedesk_execution_logs_${dateTag()}.csv`, [
+      ['Timestamp', 'Level', 'Message'],
+      ...account.logs.map((l) => [l.ts, l.level, l.message]),
+    ]);
+  };
+
   const toggleWatchSymbol = (sym: string) => {
     const exists = account.algo.symbols.includes(sym);
     const next = exists ? account.algo.symbols.filter((s) => s !== sym) : [...account.algo.symbols, sym];
@@ -429,21 +512,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           <button
             type="button"
             disabled={!account.trades.length}
-            onClick={() =>
-              downloadCsv(
-                `tradedesk_trades_${new Date().toISOString().slice(0, 10)}.csv`,
-                ['Symbol', 'Contract', 'Side', 'Lots', 'Qty', 'Entry', 'Exit', 'EntrySpot', 'ExitSpot', 'SL', 'Target', 'ExitTrigger', 'EntryDelta', 'EntryIV', 'ExitIV', 'EntryBid', 'EntryAsk', 'EntryTrend', 'NearestS1', 'DistS1Pct', 'NearestR1', 'DistR1Pct', 'GrossPnL', 'Charges', 'NetPnL', 'PnLPct', 'Strategy', 'OpenedAt', 'ClosedAt'],
-                account.trades.map((t) => [
-                  t.symbol, t.contractSymbol || '', t.side, t.lots ?? '', t.qty, t.entryPrice.toFixed(2), t.exitPrice.toFixed(2),
-                  t.entrySpot ?? '', t.exitSpot ?? '', t.sl ?? '', t.target ?? '', t.exitTrigger || t.reason,
-                  t.entryDelta ?? '', t.entryIv ?? '', t.exitIv ?? '', t.entryBid ?? '', t.entryAsk ?? '',
-                  t.entryTrend || '', t.entryNearestSupport ?? '', t.entryNearestSupportDistPct ?? '',
-                  t.entryNearestResistance ?? '', t.entryNearestResistanceDistPct ?? '',
-                  (t.grossPnl ?? t.pnl).toFixed(2), (t.charges ?? 0).toFixed(2), t.pnl.toFixed(2), t.pnlPct.toFixed(2),
-                  t.strategy, t.openedAt, t.closedAt,
-                ])
-              )
-            }
+            onClick={exportTradesCsv}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> Trade CSV
@@ -451,13 +520,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           <button
             type="button"
             disabled={!account.cycleLogs?.length}
-            onClick={() =>
-              downloadCsv(
-                `tradedesk_cycle_logs_${new Date().toISOString().slice(0, 10)}.csv`,
-                ['Time', 'Symbol', 'Spot', 'PCR', 'Expiry', 'DTE', 'Decision', 'Confidence', 'GuardrailReason', 'Model', 'TokenFree'],
-                (account.cycleLogs || []).map((c) => [c.time, c.symbol, c.spot, c.pcr, c.expiry, c.dte, c.decision, c.confidence, c.guardrailReason, c.model, c.tokenFree ? 'true' : 'false'])
-              )
-            }
+            onClick={exportCycleLogsCsv}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> Cycle CSV
@@ -465,13 +528,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           <button
             type="button"
             disabled={!account.positions.length}
-            onClick={() =>
-              downloadCsv(
-                `tradedesk_positions_${new Date().toISOString().slice(0, 10)}.csv`,
-                ['Symbol', 'Contract', 'Side', 'Qty', 'Entry', 'SL', 'Target', 'Segment', 'OpenedAt'],
-                account.positions.map((p) => [p.symbol, p.contractSymbol || '', p.side, p.qty, p.entryPrice.toFixed(2), p.sl ?? '', p.target ?? '', p.segment, p.openedAt])
-              )
-            }
+            onClick={exportPositionsCsv}
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-xs font-medium text-slate-700 dark:text-slate-200 disabled:opacity-40 cursor-pointer"
           >
             <Download className="w-3.5 h-3.5" /> Positions CSV
@@ -932,13 +989,22 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             Open Positions ({account.positions.length})
           </div>
           {account.positions.length > 0 && (
-            <button
-              type="button"
-              onClick={(e) => { e.stopPropagation(); squareOffAll('Manual Square Off All'); }}
-              className="px-2.5 py-1 rounded-md bg-rose-500/15 border border-rose-500/35 text-[11px] font-semibold text-rose-600 dark:text-rose-300 cursor-pointer"
-            >
-              Square Off All
-            </button>
+            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={exportPositionsCsv}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> Export CSV
+              </button>
+              <button
+                type="button"
+                onClick={() => squareOffAll('Manual Square Off All')}
+                className="px-2.5 py-1 rounded-md bg-rose-500/15 border border-rose-500/35 text-[11px] font-semibold text-rose-600 dark:text-rose-300 cursor-pointer"
+              >
+                Square Off All
+              </button>
+            </div>
           )}
         </div>
         {openPositions && (
@@ -1059,6 +1125,13 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               <ChevronDown className={`w-4 h-4 text-amber-500 transition-transform ${openPending ? '' : '-rotate-90'}`} />
               Pending Limit Orders ({account.pendingOrders.length})
             </span>
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); exportPendingOrdersCsv(); }}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> Export CSV
+            </button>
           </div>
           {openPending && (
             <div className="border-t border-slate-200 dark:border-[#23314c] divide-y divide-slate-200/70 dark:divide-[#1c2840]">
@@ -1086,9 +1159,18 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             </span>
           </div>
           {(account.cycleLogs || []).length > 0 && (
-            <button type="button" onClick={(e) => { e.stopPropagation(); clearCycleLogs(); }} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
-              Clear
-            </button>
+            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={exportCycleLogsCsv}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> Export CSV
+              </button>
+              <button type="button" onClick={clearCycleLogs} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
+                Clear
+              </button>
+            </div>
           )}
         </div>
         {openAudits && (
@@ -1166,7 +1248,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10.5px] text-slate-600 dark:text-slate-400">
                     <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5">
                       <span className="font-bold text-slate-900 dark:text-slate-100">Hard Entry Guards (0-tok fast-path):</span>{' '}
-                      Rules loaded · Live fresh quote (&le;60s, non-synthetic) · Active session (no chop/late cutoff) · Auto-entry ON · Max open ({account.algo.maxOpenPositions}) · Bullion cap 1 · Max 2 losses/IST day · 3% daily loss limit · Bias ≠ Neutral &amp; Conf ≥ {account.algo.minConfidencePct}% · OI flow aligned (2% totOI) · 90m same-side &amp; 35m cross-flip cooldown · 8h strike lock (≥2 losses) · Strike writer-wall (OI chg ≥20% or unconfirmed ≥8%) · RSI band 28–72 · S&amp;R buffer &gt; minSrBuf.
+                      Rules loaded · Live fresh quote (&le;60s, non-synthetic) · Active session (no chop/late cutoff) · Auto-entry ON · Max open ({account.algo.maxOpenPositions}) · Bullion cap 1 · 3% daily loss limit · Bias ≠ Neutral &amp; Conf ≥ {account.algo.minConfidencePct}% · OI flow aligned (2% totOI) · 90m same-side &amp; 35m cross-flip cooldown · 8h strike lock (≥2 losses) · Strike writer-wall (OI chg ≥20% or unconfirmed ≥8%) · RSI band 28–72 · S&amp;R buffer &gt; minSrBuf.
                     </div>
                     <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5">
                       <span className="font-bold text-slate-900 dark:text-slate-100">Exits, Low-DTE &amp; AI Gate:</span>{' '}
@@ -1339,7 +1421,18 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               <ChevronDown className={`w-4 h-4 text-amber-500 transition-transform ${openLedger ? '' : '-rotate-90 text-slate-400'}`} />
               Closed Trade Ledger ({account.trades.length})
             </span>
-            <span className="font-mono-num text-xs text-slate-500">Net {formatCompactINR(metrics.realisedNet, true)}</span>
+            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+              <span className="font-mono-num text-xs text-slate-500">Net {formatCompactINR(metrics.realisedNet, true)}</span>
+              {account.trades.length > 0 && (
+                <button
+                  type="button"
+                  onClick={exportTradesCsv}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+                >
+                  <Download className="w-3 h-3" /> Export CSV
+                </button>
+              )}
+            </div>
           </div>
           {openLedger && (
             <div className="border-t border-slate-200 dark:border-[#23314c] overflow-x-auto max-h-72">
@@ -1391,6 +1484,15 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
               <ChevronDown className={`w-4 h-4 text-rose-500 transition-transform ${openLosses ? '' : '-rotate-90 text-slate-400'}`} />
               Automated Loss Diagnosis ({losingTrades.length})
             </span>
+            {losingTrades.length > 0 && (
+              <button
+                type="button"
+                onClick={(e) => { e.stopPropagation(); exportLossDiagnosisCsv(); }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> Export CSV
+              </button>
+            )}
           </div>
           {openLosses && (
             <div className="border-t border-slate-200 dark:border-[#23314c] p-3 space-y-2 max-h-72 overflow-y-auto">
@@ -1435,9 +1537,18 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             Execution Log ({account.logs.length})
           </span>
           {account.logs.length > 0 && (
-            <button type="button" onClick={(e) => { e.stopPropagation(); clearLogs(); }} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
-              Clear
-            </button>
+            <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                onClick={exportExecutionLogsCsv}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#22324f] cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> Export CSV
+              </button>
+              <button type="button" onClick={clearLogs} className="text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer">
+                Clear
+              </button>
+            </div>
           )}
         </div>
         {openLogs && (

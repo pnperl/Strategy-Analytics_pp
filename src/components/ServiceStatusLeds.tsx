@@ -32,6 +32,7 @@ interface ServicesPayload {
     news: ServiceItem;
     brackets: ServiceItem;
     ai: ServiceItem;
+    kite?: ServiceItem;
   };
 }
 
@@ -170,6 +171,7 @@ export const ServiceStatusLeds: React.FC = () => {
         { key: 'news', short: 'N', item: data.services.news },
         { key: 'brackets', short: 'B', item: data.services.brackets },
         { key: 'ai', short: 'AI', item: data.services.ai },
+        ...(data.services.kite ? [{ key: 'kite', short: 'Z', item: data.services.kite }] : []),
       ]
     : [];
 

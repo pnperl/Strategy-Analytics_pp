@@ -46,7 +46,6 @@ export const ALGO_TRANSIENT_COOLDOWN_MS = 90_000;
 export const ALGO_DAILY_QUOTA_COOLDOWN_MS = 30 * 60_000;
 export const ALGO_TIME_STOP_MAX_PNL_PCT = 5; // Override #7 / spec: time-stop only if P&L <= +5%
 export const ALGO_DAILY_LOSS_LIMIT_PCT = 3;
-export const ALGO_MAX_LOSSES_PER_IST_DAY = 2; // Override #10
 
 export interface AlgoOpenPositionInput {
   id: string;
@@ -781,19 +780,7 @@ export function checkCooldownsAndGuards(params: {
     }
   }
 
-  // 6. Override #10: no new entries after 2 losing trades in one IST day
-  const todayIst = getIstParts(new Date(nowMs)).dateStr;
-  const lossesFromRecent = params.recentLosses.filter(
-    (l) => l.netPnlRs < 0 && getIstParts(new Date(l.exitAt)).dateStr === todayIst
-  ).length;
-  const lossesToday = Math.max(params.lossesTodayCount ?? 0, lossesFromRecent);
-  if (lossesToday >= ALGO_MAX_LOSSES_PER_IST_DAY) {
-    fail('2-Loss IST Day Limit', `${lossesToday} losing trades today (limit ${ALGO_MAX_LOSSES_PER_IST_DAY})`);
-  } else {
-    pass('2-Loss IST Day Limit', `${lossesToday}/${ALGO_MAX_LOSSES_PER_IST_DAY} losses`);
-  }
-
-  // 7. Existing 3% daily loss limit
+  // 6. Existing 3% daily loss limit
   if (typeof params.accountEquity === 'number' && params.accountEquity > 0 && typeof params.realizedPnlTodayRs === 'number') {
     const limitRs = params.accountEquity * (ALGO_DAILY_LOSS_LIMIT_PCT / 100);
     if (params.realizedPnlTodayRs <= -limitRs) {

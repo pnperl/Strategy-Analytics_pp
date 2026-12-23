@@ -332,6 +332,23 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() =>
+                  exportCsv(`${chain.symbol}_trade_plan.csv`, [
+                    ['Symbol', 'Expiry', 'Spot', 'Action', 'Direction', 'Confidence', 'Strike', 'Entry', 'StopLoss', 'Target', 'RiskReward', 'Model', 'Rationale', 'RiskWarnings'],
+                    [
+                      chain.symbol, chain.expiry.dateIso, chain.spot, plan.action, plan.direction,
+                      plan.confidence, plan.suggestedStrike, plan.entryPrice, plan.stopLoss,
+                      plan.targetPrice, plan.riskReward, plan.modelUsed,
+                      plan.rationale.join(' | '), plan.riskWarnings.join(' | '),
+                    ],
+                  ])
+                }
+                className="h-7 px-2 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1 cursor-pointer"
+              >
+                <Download className="w-3 h-3" /> CSV
+              </button>
+              <button
+                type="button"
                 onClick={() => exportJson(`${chain.symbol}_trade_plan.json`, { symbol: chain.symbol, expiry: chain.expiry.dateIso, spot: chain.spot, plan })}
                 className="h-7 px-2 rounded-md border border-slate-300 dark:border-[#23314c] bg-slate-100 dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
               >

@@ -34,7 +34,7 @@ import {
   saveGoldenGooseConfig,
 } from './server/goldenGooseConfig.ts';
 import { fetchGoldenGooseMarketData } from './server/goldenGooseMarketData.ts';
-import { probeKiteCli } from './server/kiteCliAdapter.ts';
+import { getKiteCliStatus, probeKiteCli } from './server/kiteCliAdapter.ts';
 import {
   generateMarketScan,
   generateTradePlan,
@@ -1705,6 +1705,7 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
   const news = getNewsCalendarStatus();
   const brackets = getSafetyNetStatus();
   const ai = getAiTelemetry();
+  const kite = getKiteCliStatus();
   const market = getIstMarketState();
   const totalAiRpm = ai.models.reduce((acc, m) => acc + (m.rpm || 0), 0);
   const maxCooldown = ai.models.reduce((acc, m) => Math.max(acc, m.cooldownSec || 0), 0);
@@ -1755,6 +1756,17 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
         dedupeHits: ai.dedupeHits,
         fastPathSkips: ai.fastPathSkips,
         cooldownSec: maxCooldown,
+      },
+      kite: {
+        label: 'Zerodha Kite CLI',
+        status: kite.active ? 'live' : kite.available ? 'degraded' : 'standby',
+        detail: kite.active
+          ? 'Connected (primary index & VIX candles)'
+          : kite.available
+            ? 'Installed — run kite auth login'
+            : 'Not installed (Groww/Yahoo active)',
+        lastAt: kite.checkedAt,
+        intervalSec: 60,
       },
     },
   });
@@ -1998,6 +2010,7 @@ async function start() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[TradeDesk] Server running on http://localhost:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
+    void probeKiteCli(false);
   });
 }
 
