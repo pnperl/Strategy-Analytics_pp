@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "updatedAt": null,
+  "driveParquet": null,
+  "localVaultPath": "",
+  "defaults": {
+    "symbol": "^NSEI",
+    "vixSymbol": "^INDIAVIX",
+    "range": "5y",
+    "lotSize": 65,
+    "lots": 1,
+    "premiumMin": 200,
+    "premiumMax": 400,
+    "hedgeOtmPct": 2,
+    "rollDayOfMonth": 18,
+    "brokeragePerLegRs": 20,
+    "slippagePtsPerLeg": 1,
+    "useBlackoutDates": true,
+    "customBlackoutDates": []
+  }
+}

@@ -2171,6 +2171,53 @@ export interface AlgoRecentLossSnapshot {
   exitSpot: number;
 }
 
+export interface AlgoCycleDetails {
+  sessionPhase?: string;
+  sessionLabel?: string;
+  sessionDetail?: string;
+  istTime?: string;
+  segmentKey?: string;
+  dayPct?: number;
+  bias?: 'BULL' | 'BEAR' | 'NEUTRAL';
+  score?: number;
+  scoreFactors?: string[];
+  engineConfidencePct?: number;
+  aiConfidencePct?: number | null;
+  trend?: 'Bullish' | 'Bearish' | 'Sideways';
+  isStrongTrend?: boolean;
+  move3hPct?: number;
+  ema9?: number | null;
+  ema21?: number | null;
+  emaGapPct?: number | null;
+  rsi14?: number | null;
+  candle15mCount?: number;
+  netPutCallOiChg?: number;
+  totalCeOi?: number;
+  totalPeOi?: number;
+  maxPain?: number;
+  s1?: number | null;
+  s1DistPct?: number | null;
+  r1?: number | null;
+  r1DistPct?: number | null;
+  candidateContract?: string | null;
+  candidateStrike?: number | null;
+  candidateType?: 'CE' | 'PE' | null;
+  candidateDelta?: number | null;
+  candidateLtp?: number | null;
+  candidateOi?: number | null;
+  candidateVolume?: number | null;
+  isLowDte?: boolean;
+  effectiveSlCap?: number;
+  effectiveMaxHoldMin?: number;
+  minConfidencePct?: number;
+  targetPct?: number;
+  sourceLabel?: string;
+  synthetic?: boolean;
+  marketSummary?: string;
+  thresholds?: AlgoSegmentThresholds;
+  logicSummary?: string[];
+}
+
 export interface AlgoCycleLog {
   id: string;
   time: string;
@@ -2186,6 +2233,7 @@ export interface AlgoCycleLog {
   tokenFree: boolean;
   directionNote?: string;
   checklist?: ChecklistItem[];
+  details?: AlgoCycleDetails;
 }
 
 export function diagnoseLosingTrade(trade: {

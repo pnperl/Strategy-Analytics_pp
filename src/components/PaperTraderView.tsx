@@ -100,14 +100,19 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
     rulesStatus,
     rulesError,
     metrics,
+    cloudSync,
+    signInForCloudSync,
+    signOutCloudSync,
   } = usePaper();
 
-  const [openAlgo, setOpenAlgo] = useState(true);
-  const [openTicket, setOpenTicket] = useState(true);
+  const [openAlgo, setOpenAlgo] = useState(false);
+  const [openTicket, setOpenTicket] = useState(false);
   const [openWatch, setOpenWatch] = useState(false);
-  const [openPositions, setOpenPositions] = useState(true);
+  const [openPositions, setOpenPositions] = useState(false);
   const [openPending, setOpenPending] = useState(false);
   const [openAudits, setOpenAudits] = useState(false);
+  const [openCurrentLogic, setOpenCurrentLogic] = useState(false);
+  const [expandedCycleIds, setExpandedCycleIds] = useState<Record<string, boolean>>({});
   const [openLedger, setOpenLedger] = useState(false);
   const [openLosses, setOpenLosses] = useState(false);
   const [openLogs, setOpenLogs] = useState(false);
@@ -373,11 +378,35 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           Market rules not loaded — paper order entry and F&amp;O quantity calculations are disabled. ({rulesError || 'API error'})
         </div>
       )}
-      {serverSafetyStatus.isTemporary && (
-        <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
-          Storage is temporary: paper positions and stops will be lost on restart
+      {cloudSync.status === 'synced' ? (
+        <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200">
+          <span className="font-semibold">
+            Cloud sync active{cloudSync.email ? ` (${cloudSync.email})` : ''} — paper positions, stops, trades &amp; settings sync across all devices.
+          </span>
+          <button
+            type="button"
+            onClick={() => { void signOutCloudSync(); }}
+            className="px-2.5 py-1 rounded-md border border-emerald-500/40 hover:bg-emerald-500/20 text-[11px] font-semibold cursor-pointer"
+          >
+            Sign out
+          </button>
         </div>
-      )}
+      ) : serverSafetyStatus.isTemporary ? (
+        <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+          <span>
+            Storage is temporary: paper positions and stops will be lost on restart
+            {cloudSync.error ? ` — ${cloudSync.error}` : ''}
+          </span>
+          <button
+            type="button"
+            disabled={cloudSync.status === 'connecting'}
+            onClick={() => { void signInForCloudSync(); }}
+            className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-slate-950 text-[11px] font-bold cursor-pointer"
+          >
+            {cloudSync.status === 'connecting' ? 'Connecting...' : 'Sign in with Google to Sync'}
+          </button>
+        </div>
+      ) : null}
       {serverSafetyStatus.missingBracketIds.length > 0 && (
         <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
           Post-restart reconciliation: {serverSafetyStatus.missingBracketIds.length} open position(s) have no saved server bracket. Review and set SL/Target immediately.
@@ -1063,43 +1092,241 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           )}
         </div>
         {openAudits && (
-          <div className="border-t border-slate-200 dark:border-[#23314c] overflow-x-auto max-h-[380px]">
-            {(account.cycleLogs || []).length === 0 ? (
-              <div className="text-xs text-slate-500 text-center py-4">Run a cycle to inspect autonomous decisions, token-free fast-paths, and guardrails.</div>
-            ) : (
-              <table className="w-full text-[11px] font-mono-num border-collapse min-w-[680px]">
-                <thead>
-                  <tr className="bg-slate-100 dark:bg-[#19253b] text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-[#23314c] sticky top-0">
-                    <th className="px-2.5 py-1.5 text-left">Time</th>
-                    <th className="px-2.5 py-1.5 text-left">Symbol</th>
-                    <th className="px-2.5 py-1.5 text-right">Spot</th>
-                    <th className="px-2.5 py-1.5 text-right">PCR</th>
-                    <th className="px-2.5 py-1.5 text-left">Exp (DTE)</th>
-                    <th className="px-2.5 py-1.5 text-left">Decision</th>
-                    <th className="px-2.5 py-1.5 text-right">Conf</th>
-                    <th className="px-2.5 py-1.5 text-left">Guardrail / Model</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
-                  {(account.cycleLogs || []).slice(0, 100).map((c) => (
-                    <tr key={c.id}>
-                      <td className="px-2.5 py-1.5 text-slate-500 whitespace-nowrap">{formatTime(c.time)}</td>
-                      <td className="px-2.5 py-1.5 font-semibold">{c.symbol}</td>
-                      <td className="px-2.5 py-1.5 text-right">{c.spot > 0 ? `₹${formatOptPx(c.spot)}` : '–'}</td>
-                      <td className="px-2.5 py-1.5 text-right">{c.pcr > 0 ? c.pcr.toFixed(2) : '–'}</td>
-                      <td className="px-2.5 py-1.5 whitespace-nowrap">{c.expiry} ({c.dte}d)</td>
-                      <td className={`px-2.5 py-1.5 font-bold whitespace-nowrap ${c.decision.startsWith('ENTER') ? 'text-emerald-600 dark:text-emerald-400' : c.decision === 'EXIT_POSITION' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
-                        {c.decision}
-                      </td>
-                      <td className="px-2.5 py-1.5 text-right">{c.confidence}%</td>
-                      <td className="px-2.5 py-1.5 font-sans text-slate-600 dark:text-slate-300 max-w-[320px] truncate" title={`${c.guardrailReason} [${c.model}]`}>
-                        {c.guardrailReason} <span className="font-mono-num text-[10px] text-slate-400">[{c.tokenFree ? '0-tok' : c.model}]</span>
-                      </td>
+          <div className="border-t border-slate-200 dark:border-[#23314c] divide-y divide-slate-200/70 dark:divide-[#1c2840]">
+            {/* Collapsible Current Algo Logic Reference (collapsed by default) */}
+            <div className="bg-slate-50/70 dark:bg-[#0f172a]/50">
+              <button
+                type="button"
+                onClick={() => setOpenCurrentLogic((v) => !v)}
+                className="w-full flex items-center justify-between px-4 py-2 text-left text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-slate-100/70 dark:hover:bg-[#19253b]/60 cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${openCurrentLogic ? 'text-amber-500' : '-rotate-90 text-slate-400'}`} />
+                  Current Algo Logic &amp; Active Thresholds (12-Step Pipeline)
+                </span>
+                <span className="text-[10px] font-mono-num text-slate-500">
+                  Min Conf {account.algo.minConfidencePct}% · SL 8%–{account.algo.maxSlPct}% · Target {account.algo.targetPct}% · Hold ≤{account.algo.maxHoldMinutes}m
+                </span>
+              </button>
+              {openCurrentLogic && (
+                <div className="px-4 pb-3 pt-1 text-[11px] text-slate-700 dark:text-slate-300 space-y-2.5">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+                    <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5 space-y-1">
+                      <div className="font-bold text-slate-900 dark:text-slate-100">Session Windows (IST)</div>
+                      <ul className="space-y-0.5 text-[10.5px] font-mono-num text-slate-600 dark:text-slate-400">
+                        <li>INDEX: 09:15–15:30 · Opening chop 09:15–09:45</li>
+                        <li>MCX: 09:00–23:30 (EDT) / 23:55 (EST) · Chop 09:00–09:20</li>
+                        <li>Late-entry cutoff: final 25m · EOD square-off: final 15m</li>
+                        <li>Weekends &amp; NSE/BSE/MCX holidays: blocked</li>
+                      </ul>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5 space-y-1">
+                      <div className="font-bold text-slate-900 dark:text-slate-100">Trend Order (15m Candles, ≥30 bars)</div>
+                      <ol className="list-decimal list-inside space-y-0.5 text-[10.5px] text-slate-600 dark:text-slate-400">
+                        <li>3h move ≤ −strong3h → Bearish</li>
+                        <li>3h move ≥ +strong3h → Bullish</li>
+                        <li>EMA9/21 gap ≥ emaMin &amp; 3h ≥ chg3hMin (same sign)</li>
+                        <li>Day move ≥ dayMin only if 3h has same sign</li>
+                        <li>Otherwise → Sideways</li>
+                      </ol>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5 space-y-1">
+                      <div className="font-bold text-slate-900 dark:text-slate-100">Scoring &amp; Confidence Formula</div>
+                      <ul className="space-y-0.5 text-[10.5px] font-mono-num text-slate-600 dark:text-slate-400">
+                        <li>Trend Bull/Bear ±26 (else Day ±0.25%: ±10)</li>
+                        <li>3h move ≥ ±0.25%: ±10 · EMA gap ±0.05%: ±14</li>
+                        <li>Net PE−CE OI chg &gt; max(1k, 1.5% totOI): ±18</li>
+                        <li>PCR ≥1.12 / ≤0.85: ±18 (INDEX) / ±12 (MCX)</li>
+                        <li>Bias: ≥+20 BULL, ≤−20 BEAR, else NEUTRAL</li>
+                        <li>Conf = clamp(35, 92, round(45 + |score|×0.6))</li>
+                      </ul>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-[#23314c]">
+                    <table className="w-full text-[10.5px] font-mono-num bg-white dark:bg-[#131c2e]">
+                      <thead className="bg-slate-100 dark:bg-[#19253b] text-slate-600 dark:text-slate-400">
+                        <tr>
+                          <th className="px-2 py-1 text-left">Segment</th>
+                          <th className="px-2 py-1 text-right">emaMin</th>
+                          <th className="px-2 py-1 text-right">chg3hMin</th>
+                          <th className="px-2 py-1 text-right">dayMin</th>
+                          <th className="px-2 py-1 text-right">strong3h</th>
+                          <th className="px-2 py-1 text-right">minSrBuf</th>
+                          <th className="px-2 py-1 text-right">crossFlip</th>
+                          <th className="px-2 py-1 text-right">pcrWt</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
+                        <tr><td className="px-2 py-1 font-semibold">INDEX</td><td className="px-2 py-1 text-right">0.12%</td><td className="px-2 py-1 text-right">0.18%</td><td className="px-2 py-1 text-right">0.65%</td><td className="px-2 py-1 text-right">0.55%</td><td className="px-2 py-1 text-right">0.40%</td><td className="px-2 py-1 text-right">0.35%</td><td className="px-2 py-1 text-right">18</td></tr>
+                        <tr><td className="px-2 py-1 font-semibold">MCX_OTHER</td><td className="px-2 py-1 text-right">0.18%</td><td className="px-2 py-1 text-right">0.30%</td><td className="px-2 py-1 text-right">0.85%</td><td className="px-2 py-1 text-right">0.75%</td><td className="px-2 py-1 text-right">0.50%</td><td className="px-2 py-1 text-right">0.45%</td><td className="px-2 py-1 text-right">12</td></tr>
+                        <tr><td className="px-2 py-1 font-semibold">MCX_ENERGY</td><td className="px-2 py-1 text-right">0.25%</td><td className="px-2 py-1 text-right">0.45%</td><td className="px-2 py-1 text-right">1.15%</td><td className="px-2 py-1 text-right">1.00%</td><td className="px-2 py-1 text-right">0.70%</td><td className="px-2 py-1 text-right">0.60%</td><td className="px-2 py-1 text-right">12</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[10.5px] text-slate-600 dark:text-slate-400">
+                    <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5">
+                      <span className="font-bold text-slate-900 dark:text-slate-100">Hard Entry Guards (0-tok fast-path):</span>{' '}
+                      Rules loaded · Live fresh quote (&le;60s, non-synthetic) · Active session (no chop/late cutoff) · Auto-entry ON · Max open ({account.algo.maxOpenPositions}) · Bullion cap 1 · Max 2 losses/IST day · 3% daily loss limit · Bias ≠ Neutral &amp; Conf ≥ {account.algo.minConfidencePct}% · OI flow aligned (2% totOI) · 90m same-side &amp; 35m cross-flip cooldown · 8h strike lock (≥2 losses) · Strike writer-wall (OI chg ≥20% or unconfirmed ≥8%) · RSI band 28–72 · S&amp;R buffer &gt; minSrBuf.
+                    </div>
+                    <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5">
+                      <span className="font-bold text-slate-900 dark:text-slate-100">Exits, Low-DTE &amp; AI Gate:</span>{' '}
+                      Low-DTE (≤1.5d on position&apos;s own expiryIso): hold ≤30m, SL cap ≤10%, Δ target ~0.63 (normal ~0.56). Priority exits: Target, SL (floor 8%), EOD (final 15m), Time-Stop (only if P&amp;L ≤+5%). Hold fast-path skips AI when held &lt;12m (no opposite trend) or away from bracket edge. AI (flash-lite ↔ helium, 120s cache) must match bias &amp; trend and pass both AI &amp; engine min confidence ({account.algo.minConfidencePct}%). Uncached live quote refresh required before execution.
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Expandable Cycle Log Rows (all collapsed by default) */}
+            <div className="overflow-x-auto max-h-[420px]">
+              {(account.cycleLogs || []).length === 0 ? (
+                <div className="text-xs text-slate-500 text-center py-4">Run a cycle to inspect autonomous decisions, token-free fast-paths, and guardrails.</div>
+              ) : (
+                <table className="w-full text-[11px] font-mono-num border-collapse min-w-[700px]">
+                  <thead>
+                    <tr className="bg-slate-100 dark:bg-[#19253b] text-slate-600 dark:text-slate-400 border-b border-slate-200 dark:border-[#23314c] sticky top-0 z-10">
+                      <th className="w-7 px-2 py-1.5" />
+                      <th className="px-2 py-1.5 text-left">Time</th>
+                      <th className="px-2 py-1.5 text-left">Symbol</th>
+                      <th className="px-2 py-1.5 text-right">Spot</th>
+                      <th className="px-2 py-1.5 text-right">PCR</th>
+                      <th className="px-2 py-1.5 text-left">Exp (DTE)</th>
+                      <th className="px-2 py-1.5 text-left">Decision</th>
+                      <th className="px-2 py-1.5 text-right">Conf</th>
+                      <th className="px-2 py-1.5 text-left">Guardrail / Model</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/70 dark:divide-[#1c2840]">
+                    {(account.cycleLogs || []).slice(0, 100).map((c) => {
+                      const isExp = Boolean(expandedCycleIds[c.id]);
+                      const d = c.details;
+                      return (
+                        <React.Fragment key={c.id}>
+                          <tr
+                            onClick={() => setExpandedCycleIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))}
+                            className="cursor-pointer hover:bg-slate-50 dark:hover:bg-[#19253b]/50"
+                          >
+                            <td className="px-2 py-1.5 text-slate-400">
+                              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isExp ? 'text-amber-500' : '-rotate-90'}`} />
+                            </td>
+                            <td className="px-2 py-1.5 text-slate-500 whitespace-nowrap">{formatTime(c.time)}</td>
+                            <td className="px-2 py-1.5 font-semibold">{c.symbol}</td>
+                            <td className="px-2 py-1.5 text-right">{c.spot > 0 ? `₹${formatOptPx(c.spot)}` : '–'}</td>
+                            <td className="px-2 py-1.5 text-right">{c.pcr > 0 ? c.pcr.toFixed(2) : '–'}</td>
+                            <td className="px-2 py-1.5 whitespace-nowrap">{c.expiry} ({c.dte}d)</td>
+                            <td className={`px-2 py-1.5 font-bold whitespace-nowrap ${c.decision.startsWith('ENTER') ? 'text-emerald-600 dark:text-emerald-400' : c.decision === 'EXIT_POSITION' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-600 dark:text-amber-400'}`}>
+                              {c.decision}
+                            </td>
+                            <td className="px-2 py-1.5 text-right">{c.confidence}%</td>
+                            <td className="px-2 py-1.5 font-sans text-slate-600 dark:text-slate-300 max-w-[320px] truncate" title={`${c.guardrailReason} [${c.model}]`}>
+                              {c.guardrailReason} <span className="font-mono-num text-[10px] text-slate-400">[{c.tokenFree ? '0-tok' : c.model}]</span>
+                            </td>
+                          </tr>
+                          {isExp && (
+                            <tr className="bg-slate-50/90 dark:bg-[#0f172a]/80 font-sans">
+                              <td colSpan={9} className="px-4 py-3 space-y-2.5 text-[11px] text-slate-700 dark:text-slate-300">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                    {c.guardrailReason}
+                                    <span className="ml-2 font-mono-num text-[10px] text-slate-500">
+                                      [{c.tokenFree ? '0-tok deterministic-fast-path' : c.model}]
+                                      {d?.sourceLabel ? ` · Feed: ${d.sourceLabel}` : ''}
+                                      {d?.synthetic ? ' · SYNTHETIC' : ''}
+                                    </span>
+                                  </div>
+                                  {d?.istTime && (
+                                    <span className="font-mono-num text-[10px] text-slate-500">
+                                      {d.istTime} IST · {d.sessionLabel || d.sessionPhase}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {c.directionNote && (
+                                  <div className="rounded-md bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] px-2.5 py-1.5 text-[10.5px]">
+                                    <span className="font-semibold text-slate-900 dark:text-slate-100">Direction Note:</span> {c.directionNote}
+                                  </div>
+                                )}
+
+                                {d ? (
+                                  <>
+                                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 font-mono-num text-[10.5px]">
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">Trend / Day</div>
+                                        <div className="font-semibold">{d.trend ?? '–'} {d.isStrongTrend ? '(Strong)' : ''}</div>
+                                        <div className="text-[10px] text-slate-500">Day {d.dayPct != null ? `${d.dayPct >= 0 ? '+' : ''}${d.dayPct}%` : '–'} · 3h {d.move3hPct != null ? `${d.move3hPct >= 0 ? '+' : ''}${d.move3hPct}%` : '–'}</div>
+                                      </div>
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">EMAs / RSI (15m)</div>
+                                        <div className="font-semibold">Gap {d.emaGapPct != null ? `${d.emaGapPct >= 0 ? '+' : ''}${d.emaGapPct}%` : '–'}</div>
+                                        <div className="text-[10px] text-slate-500">E9 {d.ema9 ?? '–'} · E21 {d.ema21 ?? '–'} · RSI {d.rsi14 ?? '–'} ({d.candle15mCount ?? 0}b)</div>
+                                      </div>
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">Score / Conf</div>
+                                        <div className="font-semibold">{d.bias ?? '–'} ({d.score != null ? `${d.score >= 0 ? '+' : ''}${d.score}` : '–'})</div>
+                                        <div className="text-[10px] text-slate-500">Eng {d.engineConfidencePct ?? '–'}%{d.aiConfidencePct != null ? ` · AI ${d.aiConfidencePct}%` : ''} · Min {d.minConfidencePct ?? '–'}%</div>
+                                      </div>
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">OI / Max Pain</div>
+                                        <div className="font-semibold">PCR {c.pcr.toFixed(2)} · MP {d.maxPain ?? '–'}</div>
+                                        <div className="text-[10px] text-slate-500">Net Δ {d.netPutCallOiChg != null ? Math.round(d.netPutCallOiChg).toLocaleString('en-IN') : '–'}</div>
+                                      </div>
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">S&amp;R Levels</div>
+                                        <div className="font-semibold">S1 {d.s1 ?? '–'} ({d.s1DistPct != null ? `${d.s1DistPct.toFixed(2)}%` : '–'})</div>
+                                        <div className="text-[10px] text-slate-500">R1 {d.r1 ?? '–'} ({d.r1DistPct != null ? `${d.r1DistPct.toFixed(2)}%` : '–'})</div>
+                                      </div>
+                                      <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
+                                        <div className="text-[9.5px] font-sans text-slate-500">Candidate / Limits</div>
+                                        <div className="font-semibold truncate" title={d.candidateContract || 'None'}>{d.candidateStrike ? `${d.candidateStrike} ${d.candidateType} Δ${d.candidateDelta?.toFixed(2) ?? '–'}` : 'None'}</div>
+                                        <div className="text-[10px] text-slate-500">SL≤{d.effectiveSlCap ?? '–'}% · Hold≤{d.effectiveMaxHoldMin ?? '–'}m {d.isLowDte ? '(LowDTE)' : ''}</div>
+                                      </div>
+                                    </div>
+
+                                    {d.logicSummary && d.logicSummary.length > 0 && (
+                                      <div className="rounded-md bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-2 space-y-0.5">
+                                        <div className="font-semibold text-[10.5px] text-slate-900 dark:text-slate-100">Evaluated Logic &amp; Values</div>
+                                        <ul className="list-disc list-inside space-y-0.5 text-[10.5px] font-mono-num text-slate-600 dark:text-slate-400">
+                                          {d.logicSummary.map((line, i) => (
+                                            <li key={i}>{line}</li>
+                                          ))}
+                                        </ul>
+                                      </div>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="text-[10.5px] text-slate-500 italic">
+                                    Legacy log entry (captured before detailed snapshot logging). New cycles will record full indicator, threshold, OI, S&amp;R, and candidate values here.
+                                  </div>
+                                )}
+
+                                {c.checklist && c.checklist.length > 0 && (
+                                  <div className="rounded-md bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-2">
+                                    <div className="font-semibold text-[10.5px] text-slate-900 dark:text-slate-100 mb-1">Guardrail Checklist ({c.checklist.length})</div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1 text-[10.5px]">
+                                      {c.checklist.map((item, idx) => (
+                                        <div key={idx} className="flex items-start gap-1.5">
+                                          <span className={`font-mono-num font-bold shrink-0 ${item.status === 'PASS' ? 'text-emerald-600 dark:text-emerald-400' : item.status === 'WARN' ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                                            [{item.status}]
+                                          </span>
+                                          <span>
+                                            <strong className="text-slate-800 dark:text-slate-200">{item.rule}:</strong>{' '}
+                                            <span className="text-slate-600 dark:text-slate-400">{item.detail}</span>
+                                          </span>
+                                        </div>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
       </section>

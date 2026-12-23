@@ -21,11 +21,13 @@ import {
   RefreshCw,
   Search,
   Server,
+  Shield,
   Sun,
   TrendingUp,
   X,
 } from 'lucide-react';
 import { FeedMode, LiveFeedModal } from './components/LiveFeedModal';
+import { GoldenGooseView } from './components/GoldenGooseView';
 import { PaperTraderView } from './components/PaperTraderView';
 import { MarketRulesView } from './components/MarketRulesView';
 import { PositionSizeModal } from './components/PositionSizeModal';
@@ -145,6 +147,7 @@ const NAV_GROUPS: Array<{
     title: 'Execution',
     items: [
       { id: 'paper', label: 'Algo Paper Trader', icon: Bot },
+      { id: 'goldengoose', label: 'Golden Goose', icon: Shield },
       { id: 'backtest', label: 'Backtest', icon: LineChart },
       { id: 'portfolio', label: 'Portfolio', icon: Briefcase },
       { id: 'alerts', label: 'Alerts', icon: Bell },
@@ -584,7 +587,7 @@ export default function App() {
 
   const handleNav = (pageId: string) => {
     setMobileMenuOpen(false);
-    if (pageId === 'fnodesk' || pageId === 'rules') {
+    if (pageId === 'fnodesk' || pageId === 'rules' || pageId === 'goldengoose') {
       setActivePage(pageId);
       setActiveArg(null);
       return;
@@ -619,6 +622,7 @@ export default function App() {
   };
 
   const pageTitle = useMemo(() => {
+    if (activePage === 'goldengoose') return 'Golden Goose';
     return window.TD?.app?.titles?.[activePage] || activePage.charAt(0).toUpperCase() + activePage.slice(1);
   }, [activePage, ready]);
 
@@ -1204,6 +1208,9 @@ export default function App() {
             />
           )}
 
+          {/* React-owned Golden Goose Historical Strategy Tab */}
+          {ready && activePage === 'goldengoose' && <GoldenGooseView />}
+
           {/* React-owned Market Rules Config View */}
           {ready && activePage === 'rules' && <MarketRulesView />}
 
@@ -1211,7 +1218,7 @@ export default function App() {
           <div
             ref={viewRef}
             id="view"
-            className={`td-view max-w-[1540px] mx-auto ${ready && activePage !== 'paper' && activePage !== 'fnodesk' && activePage !== 'rules' ? 'block' : 'hidden'}`}
+            className={`td-view max-w-[1540px] mx-auto ${ready && activePage !== 'paper' && activePage !== 'fnodesk' && activePage !== 'rules' && activePage !== 'goldengoose' ? 'block' : 'hidden'}`}
           />
         </main>
       </div>

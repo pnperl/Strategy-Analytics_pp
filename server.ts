@@ -29,6 +29,12 @@ import {
 } from './server/configAudit.ts';
 import { getStorageStatus } from './server/storage.ts';
 import {
+  loadCalendarBlackoutSeeds,
+  loadGoldenGooseConfig,
+  saveGoldenGooseConfig,
+} from './server/goldenGooseConfig.ts';
+import { fetchGoldenGooseMarketData } from './server/goldenGooseMarketData.ts';
+import {
   generateMarketScan,
   generateTradePlan,
   getAiTelemetry,
@@ -1631,6 +1637,36 @@ app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, asyn
     storage,
     audit,
   });
+});
+
+// --- Golden Goose Historical Config (Drive Parquet Path) & Daily Spot/VIX ---
+app.get('/api/golden-goose/config', paperRateLimit, (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    config: loadGoldenGooseConfig(),
+    calendarBlackouts: loadCalendarBlackoutSeeds(),
+  });
+});
+
+app.post('/api/golden-goose/config', paperRateLimit, requireAuth, (req: Request, res: Response) => {
+  const saved = saveGoldenGooseConfig(req.body);
+  if (!saved.ok) {
+    res.status(400).json({ ok: false, error: saved.error });
+    return;
+  }
+  res.json({
+    ok: true,
+    config: saved.config,
+    calendarBlackouts: loadCalendarBlackoutSeeds(),
+  });
+});
+
+app.get('/api/golden-goose/market-data', paperRateLimit, async (req: Request, res: Response) => {
+  const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : '^NSEI';
+  const range = typeof req.query.range === 'string' ? req.query.range : '5y';
+  const forceFresh = req.query.force === '1' || req.query.force === 'true';
+  const data = await fetchGoldenGooseMarketData({ symbol, range, forceFresh });
+  res.status(data.ok ? 200 : 502).json(data);
 });
 
 // --- Live Rate-Limited News & Economic Calendar ---

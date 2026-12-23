@@ -29,6 +29,7 @@ import {
   isQuoteFresh,
   QUOTE_MAX_AGE_MS,
   stripMcxPrefix,
+  type AlgoCycleDetails,
   type AlgoDecision,
   type AlgoExitTrigger,
   type AlgoRecentLossSnapshot,
@@ -113,6 +114,7 @@ export interface AlgoEvaluateResponse {
   synthetic: boolean;
   updatedAt: string;
   checklist: ChecklistItem[];
+  details?: AlgoCycleDetails;
   positionUpdates: Record<string, { ltp: number; iv: number; bid: number; ask: number }>;
   entryPlan?: {
     symbol: string;
@@ -1282,6 +1284,89 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
     totalOi: metrics.totalCeOi + metrics.totalPeOi,
   });
 
+  const segThresholds = getAlgoSegmentThresholds(sym);
+  const { isLowDte, effectiveMaxHoldMinutes, effectiveSlCap } = getEffectiveLimits(cfg, chain.dteDays);
+  const desiredOptt: 'CE' | 'PE' = direction.bias === 'BEAR' ? 'PE' : 'CE';
+  const candidatePool = desiredOptt === 'CE' ? metrics.candidatesCe : metrics.candidatesPe;
+  const candidate = pickAlgoCandidate(candidatePool, isLowDte);
+
+  const buildDetails = (extra?: Partial<AlgoCycleDetails>): AlgoCycleDetails => {
+    const totalOi = metrics.totalCeOi + metrics.totalPeOi;
+    const scoreOiThresh = Math.max(1000, Math.round(totalOi * 0.015));
+    const gateOiThresh = Math.max(1000, Math.round(totalOi * 0.02));
+    const rawConf = 45 + Math.abs(direction.score) * 0.6;
+    const trendRuleMatched =
+      trend.move3hPct <= -segThresholds.strong3h
+        ? `3h ${trend.move3hPct.toFixed(2)}% ≤ -${segThresholds.strong3h}% → Bearish (strong3h)`
+        : trend.move3hPct >= segThresholds.strong3h
+          ? `3h +${trend.move3hPct.toFixed(2)}% ≥ +${segThresholds.strong3h}% → Bullish (strong3h)`
+          : trend.emaGapPct !== null && trend.emaGapPct >= segThresholds.emaMin && trend.move3hPct >= segThresholds.chg3hMin
+            ? `EMA gap +${trend.emaGapPct.toFixed(3)}% ≥ ${segThresholds.emaMin}% & 3h +${trend.move3hPct.toFixed(2)}% ≥ ${segThresholds.chg3hMin}% → Bullish`
+            : trend.emaGapPct !== null && trend.emaGapPct <= -segThresholds.emaMin && trend.move3hPct <= -segThresholds.chg3hMin
+              ? `EMA gap ${trend.emaGapPct.toFixed(3)}% ≤ -${segThresholds.emaMin}% & 3h ${trend.move3hPct.toFixed(2)}% ≤ -${segThresholds.chg3hMin}% → Bearish`
+              : chain.dayChgPct >= segThresholds.dayMin && trend.move3hPct > 0
+                ? `Day +${chain.dayChgPct.toFixed(2)}% ≥ +${segThresholds.dayMin}% & 3h > 0 → Bullish`
+                : chain.dayChgPct <= -segThresholds.dayMin && trend.move3hPct < 0
+                  ? `Day ${chain.dayChgPct.toFixed(2)}% ≤ -${segThresholds.dayMin}% & 3h < 0 → Bearish`
+                  : `No rule met (3h ${trend.move3hPct.toFixed(2)}%, EMA gap ${trend.emaGapPct ?? 'n/a'}%, Day ${chain.dayChgPct.toFixed(2)}%) → Sideways`;
+
+    return {
+      sessionPhase: session.phase,
+      sessionLabel: session.label,
+      sessionDetail: session.detail,
+      istTime: session.istTimeStr,
+      segmentKey: segThresholds.segmentKey,
+      dayPct: Number(chain.dayChgPct.toFixed(2)),
+      bias: direction.bias,
+      score: direction.score,
+      scoreFactors: direction.factors,
+      engineConfidencePct: direction.confidencePct,
+      aiConfidencePct: null,
+      trend: trend.trend,
+      isStrongTrend: trend.isStrong,
+      move3hPct: trend.move3hPct,
+      ema9: trend.ema9,
+      ema21: trend.ema21,
+      emaGapPct: trend.emaGapPct,
+      rsi14: trend.rsi14,
+      candle15mCount: candles15m.length,
+      netPutCallOiChg: metrics.netPutCallOiChg,
+      totalCeOi: metrics.totalCeOi,
+      totalPeOi: metrics.totalPeOi,
+      maxPain: metrics.maxPain,
+      s1: sr.nearestSupport?.level ?? null,
+      s1DistPct: sr.distToS1Pct,
+      r1: sr.nearestResistance?.level ?? null,
+      r1DistPct: sr.distToR1Pct,
+      candidateContract: candidate?.contractSymbol ?? null,
+      candidateStrike: candidate?.strike ?? null,
+      candidateType: candidate?.type ?? null,
+      candidateDelta: candidate?.delta ?? null,
+      candidateLtp: candidate?.ltp ?? null,
+      candidateOi: candidate?.oi ?? null,
+      candidateVolume: candidate?.volume ?? null,
+      isLowDte,
+      effectiveSlCap,
+      effectiveMaxHoldMin: effectiveMaxHoldMinutes,
+      minConfidencePct: cfg.minConfidencePct,
+      targetPct: cfg.targetPct,
+      sourceLabel: chain.sourceLabel,
+      synthetic: isEstimateOrSynthetic,
+      marketSummary: extra?.marketSummary,
+      thresholds: segThresholds,
+      logicSummary: [
+        `Session (${session.istTimeStr} IST): ${session.label} — ${session.detail}`,
+        `Trend Rule (${segThresholds.segmentKey}): ${trendRuleMatched}`,
+        `Score & Bias: ${direction.score >= 0 ? '+' : ''}${direction.score} (≥+20 BULL, ≤-20 BEAR) → ${direction.bias}`,
+        `Confidence Formula: clamp(35, 92, round(45 + |${direction.score}| × 0.6)) = round(${rawConf.toFixed(1)}) = ${direction.confidencePct}% (min ${cfg.minConfidencePct}%)`,
+        `OI Flow: Net PE−CE OI Chg ${formatCompactCount(metrics.netPutCallOiChg)} (score ±${formatCompactCount(scoreOiThresh)} = 1.5%, gate ±${formatCompactCount(gateOiThresh)} = 2.0%)`,
+        `PCR: ${metrics.pcr.toFixed(2)} (≥1.12 adds +${segThresholds.pcrWeight}, ≤0.85 adds −${segThresholds.pcrWeight}, neutral in between)`,
+        `DTE Limits (${chain.dteDays}d): ${isLowDte ? 'Low-DTE (≤1.5d)' : 'Normal (>1.5d)'} · SL ${ALGO_SL_FLOOR_PCT}%–${effectiveSlCap}% · Target ${cfg.targetPct}% · Max Hold ${effectiveMaxHoldMinutes}m · Δ target ~${isLowDte ? '0.63' : '0.56'}`,
+      ],
+      ...extra,
+    };
+  };
+
   // Check open positions on this symbol
   const symPositions = req.openPositions.filter(
     (p) => p.symbol.toUpperCase() === sym
@@ -1349,6 +1434,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
           synthetic: isEstimateOrSynthetic,
           updatedAt: chain.updatedAt,
           checklist: [{ rule: exitCheck.trigger, status: 'FAIL', detail: exitCheck.reason }],
+          details: buildDetails({ marketSummary: exitCheck.reason }),
           positionUpdates,
           exitPlan: {
             positionId: openPos.id,
@@ -1388,6 +1474,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
           synthetic: isEstimateOrSynthetic,
           updatedAt: chain.updatedAt,
           checklist: [{ rule: 'Hold Fast-Path', status: 'PASS', detail: holdReason }],
+          details: buildDetails({ marketSummary: holdReason }),
           positionUpdates,
         };
       }
@@ -1395,10 +1482,6 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   }
 
   // Step 9: Zero-token WAIT pre-filter when flat (no open position on this symbol)
-  const { isLowDte, effectiveMaxHoldMinutes, effectiveSlCap } = getEffectiveLimits(cfg, chain.dteDays);
-  const desiredOptt: 'CE' | 'PE' = direction.bias === 'BEAR' ? 'PE' : 'CE';
-  const candidatePool = desiredOptt === 'CE' ? metrics.candidatesCe : metrics.candidatesPe;
-  const candidate = pickAlgoCandidate(candidatePool, isLowDte);
 
   if (!openPos) {
     if (candleEntryBlockReason) {
@@ -1425,6 +1508,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: [{ rule: '15m Candles', status: 'FAIL', detail: candleEntryBlockReason }],
+        details: buildDetails({ marketSummary: `WAIT: ${candleEntryBlockReason}` }),
         positionUpdates,
       };
     }
@@ -1480,6 +1564,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: preGuard.checklist,
+        details: buildDetails({ marketSummary: `WAIT: ${reason}` }),
         positionUpdates,
       };
     }
@@ -1579,6 +1664,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: [{ rule: 'AI Rate Guard', status: 'WARN', detail: '429/cooldown active; no auto-retry' }],
+        details: buildDetails({ marketSummary: 'AI rate limit/cooldown active — skipped without retrying' }),
         positionUpdates,
         httpStatus: 429,
       };
@@ -1635,6 +1721,10 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
       synthetic: isEstimateOrSynthetic,
       updatedAt: chain.updatedAt,
       checklist: [{ rule: 'Post-AI Guard', status: 'FAIL', detail: reconciled.overrideReason }],
+      details: buildDetails({
+        aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+        marketSummary: `WAIT: ${reconciled.overrideReason}`,
+      }),
       positionUpdates,
     };
   }
@@ -1682,6 +1772,10 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: [{ rule: 'AI Exit', status: 'WARN', detail: aiResult.exitLogic || 'Thesis invalidated' }],
+        details: buildDetails({
+          aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+          marketSummary: aiResult.marketSummary,
+        }),
         positionUpdates,
         exitPlan: {
           positionId: openPos.id,
@@ -1756,6 +1850,17 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: postGuard.checklist,
+        details: buildDetails({
+          aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+          candidateContract: chosen?.contractSymbol ?? null,
+          candidateStrike: chosen?.strike ?? null,
+          candidateType: chosen?.type ?? null,
+          candidateDelta: chosen?.delta ?? null,
+          candidateLtp: chosen?.ltp ?? null,
+          candidateOi: chosen?.oi ?? null,
+          candidateVolume: chosen?.volume ?? null,
+          marketSummary: reason,
+        }),
         positionUpdates,
       };
     }
@@ -1786,6 +1891,10 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: [...postGuard.checklist, { rule: 'Lot Size', status: 'FAIL', detail: reason }],
+        details: buildDetails({
+          aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+          marketSummary: reason,
+        }),
         positionUpdates,
       };
     }
@@ -1827,6 +1936,19 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: false,
         updatedAt: fresh.updatedAt || chain.updatedAt,
         checklist: postGuard.checklist,
+        details: buildDetails({
+          aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+          candidateContract: chosen.contractSymbol,
+          candidateStrike: chosen.strike,
+          candidateType: chosen.type,
+          candidateDelta: chosen.delta,
+          candidateLtp: entryPx,
+          candidateOi: chosen.oi,
+          candidateVolume: chosen.volume,
+          sourceLabel: fresh.sourceLabel,
+          synthetic: false,
+          marketSummary: aiResult.marketSummary,
+        }),
         positionUpdates,
         entryPlan: {
           symbol: sym,
@@ -1883,6 +2005,10 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         synthetic: isEstimateOrSynthetic,
         updatedAt: chain.updatedAt,
         checklist: [...postGuard.checklist, { rule: 'Execution Quote Refresh', status: 'FAIL', detail: reason }],
+        details: buildDetails({
+          aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+          marketSummary: reason,
+        }),
         positionUpdates,
       };
     }
@@ -1910,6 +2036,10 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
     synthetic: isEstimateOrSynthetic,
     updatedAt: chain.updatedAt,
     checklist: [{ rule: 'AI Decision', status: 'PASS', detail: aiResult.marketSummary }],
+    details: buildDetails({
+      aiConfidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : null,
+      marketSummary: aiResult.marketSummary,
+    }),
     positionUpdates,
   };
 }

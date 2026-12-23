@@ -145,7 +145,60 @@
       "stalePositionIds": [],
       "missingBracketIds": [],
       "updatedAt": "2026-12-23T03:34:32.500Z"
+    },
+    "d_1f193588703b62ad6144": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T04:11:09.037Z"
+    },
+    "d_5ce6c6f41fc952c42aeb": {
+      "trackedPositions": [
+        {
+          "id": "mxzqq5qx_bwf59",
+          "symbol": "MCX_SILVERM",
+          "contractSymbol": "MCX_SILVERM28DEC26148000PE",
+          "side": "BUY",
+          "qty": 10,
+          "entryPrice": 2909,
+          "sl": 2559.92,
+          "target": 3723.52,
+          "openedAt": "2026-12-23T06:17:13.881Z",
+          "isOption": true,
+          "optionType": "PE",
+          "strike": 148000,
+          "expiryIso": "2026-12-28",
+          "maxHoldMin": 90,
+          "dteAtEntry": 5.15
+        }
+      ],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "mxzm0r9b_40f6q",
+        "mxzmtmp5_j6awp"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T07:14:16.663Z"
+    },
+    "d_3219d5f11d23dea11d1f": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T03:57:09.696Z"
+    },
+    "d_84e23025d10dd3fe520f": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T04:04:01.131Z"
     }
   },
-  "lastCheckAt": "2026-12-22T06:00:14.000Z"
+  "lastCheckAt": "2026-12-23T07:14:08.668Z"
 }

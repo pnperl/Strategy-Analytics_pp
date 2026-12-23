@@ -1,0 +1,343 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal non-PII parent document anchoring user-owned paper trading subcollections.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional display label for the user."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user profile doc was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest update."
+        }
+      },
+      "required": ["ownerId", "createdAt", "updatedAt"]
+    },
+    "PaperAccount": {
+      "title": "PaperAccount",
+      "description": "Compact user-scoped paper trading account summary and algo settings.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID owning this account."
+        },
+        "initialCapital": {
+          "type": "number",
+          "description": "Starting virtual capital in INR."
+        },
+        "cash": {
+          "type": "number",
+          "description": "Available virtual cash balance in INR."
+        },
+        "algo": {
+          "type": "object",
+          "description": "Bounded Autonomous AI Algo-F&O Trader settings."
+        },
+        "guardrailMemory": {
+          "type": "object",
+          "description": "Bounded cooldown memory maps."
+        },
+        "totalCyclesRun": {
+          "type": "number",
+          "description": "Count of completed algo evaluation cycles."
+        },
+        "lastCycleAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp of last completed cycle."
+        },
+        "nextCycleAt": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "ISO timestamp of next scheduled cycle."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on last update."
+        }
+      },
+      "required": ["ownerId", "initialCapital", "cash", "algo", "totalCyclesRun", "createdAt", "updatedAt"]
+    },
+    "PaperPosition": {
+      "title": "PaperPosition",
+      "description": "An open paper trading position with stop-loss and target brackets synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "contractSymbol": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "side": {
+          "type": "string",
+          "enum": ["BUY", "SELL"]
+        },
+        "qty": {
+          "type": "number"
+        },
+        "lots": {
+          "type": "number"
+        },
+        "lotSize": {
+          "type": "number"
+        },
+        "isOption": {
+          "type": "boolean"
+        },
+        "optionType": {
+          "type": "string",
+          "enum": ["CE", "PE"]
+        },
+        "strike": {
+          "type": "number"
+        },
+        "expiryIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "dteAtEntry": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "entrySpot": {
+          "type": "number"
+        },
+        "sl": {
+          "type": "number"
+        },
+        "target": {
+          "type": "number"
+        },
+        "openedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "strategy": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "maxHoldMin": {
+          "type": "number"
+        },
+        "segment": {
+          "type": "string",
+          "enum": ["EQUITY", "INDEX", "MCX_ENERGY", "MCX_BULLION", "MCX_METAL"]
+        },
+        "directionNote": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "entryLogic": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "symbol", "side", "qty", "entryPrice", "openedAt", "strategy", "segment", "createdAt", "updatedAt"]
+    },
+    "PaperTrade": {
+      "title": "PaperTrade",
+      "description": "Immutable closed paper trade ledger record synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "positionId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "contractSymbol": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "side": {
+          "type": "string",
+          "enum": ["BUY", "SELL"]
+        },
+        "qty": {
+          "type": "number"
+        },
+        "lots": {
+          "type": "number"
+        },
+        "isOption": {
+          "type": "boolean"
+        },
+        "optionType": {
+          "type": "string",
+          "enum": ["CE", "PE"]
+        },
+        "strike": {
+          "type": "number"
+        },
+        "entryPrice": {
+          "type": "number"
+        },
+        "exitPrice": {
+          "type": "number"
+        },
+        "entrySpot": {
+          "type": "number"
+        },
+        "exitSpot": {
+          "type": "number"
+        },
+        "sl": {
+          "type": "number"
+        },
+        "target": {
+          "type": "number"
+        },
+        "grossPnl": {
+          "type": "number"
+        },
+        "charges": {
+          "type": "number"
+        },
+        "pnl": {
+          "type": "number"
+        },
+        "pnlPct": {
+          "type": "number"
+        },
+        "openedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "closedAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "strategy": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "exitTrigger": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "segment": {
+          "type": "string",
+          "enum": ["EQUITY", "INDEX", "MCX_ENERGY", "MCX_BULLION", "MCX_METAL"]
+        },
+        "dteAtEntry": {
+          "type": "number"
+        },
+        "directionNote": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "entryLogic": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "exitLogic": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "guardrailNote": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "id", "symbol", "side", "qty", "entryPrice", "exitPrice", "grossPnl", "charges", "pnl", "pnlPct", "openedAt", "closedAt", "strategy", "reason", "segment", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Root ownership document per authenticated user (no PII stored)."
+    },
+    "/users/{userId}/paper/{docId}": {
+      "schema": { "$ref": "#/entities/PaperAccount" },
+      "description": "Compact paper account summary & algo config (docId == 'account')."
+    },
+    "/users/{userId}/positions/{positionId}": {
+      "schema": { "$ref": "#/entities/PaperPosition" },
+      "description": "Open paper positions and SL/Target brackets synced across all devices."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/PaperTrade" },
+      "description": "Immutable closed paper trade history synced across all devices."
+    }
+  }
+}

@@ -245,6 +245,16 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
             guardrailReason: `Market closed (${sess.openWindowText})`,
             model: 'deterministic-fast-path',
             tokenFree: true,
+            details: {
+              sessionPhase: sess.phase,
+              sessionLabel: sess.label,
+              sessionDetail: sess.detail,
+              istTime: sess.istTimeStr,
+              logicSummary: [
+                `Session (${sess.istTimeStr} IST): ${sess.label} — ${sess.detail}`,
+                `Window: ${sess.openWindowText} · auto-evaluation skipped (0 tokens)`,
+              ],
+            },
           });
           continue;
         }
@@ -331,6 +341,7 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
             tokenFree: Boolean(data.tokenFree),
             directionNote: data.directionNote,
             checklist: Array.isArray(data.checklist) ? data.checklist : [],
+            details: data.details,
           });
 
           if (data.decision === 'EXIT_POSITION' && data.exitPlan) {

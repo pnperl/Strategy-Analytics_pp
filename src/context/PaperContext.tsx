@@ -27,6 +27,31 @@ import {
   subscribeMarketRules,
   type MarketRulesLoadStatus,
 } from '../lib/marketRulesClient';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import { auth, googleProvider } from '../lib/firebase';
+import {
+  buildAccountSyncHash,
+  buildPositionBracketHash,
+  createCloudTrade,
+  deleteCloudPosition,
+  deleteCloudTrade,
+  ensureCloudUserDoc,
+  loadCloudPaperExists,
+  sanitizeFirestoreId,
+  seedCloudFromLocal,
+  subscribeCloudPaperState,
+  syncAccountSummaryToCloud,
+  upsertCloudPosition,
+} from '../lib/paperCloudSync';
+
+export interface CloudSyncState {
+  status: 'disconnected' | 'connecting' | 'synced' | 'error';
+  uid: string | null;
+  email: string | null;
+  displayName: string | null;
+  lastSyncedAt: string | null;
+  error: string | null;
+}
 
 export type PaperOrderSide = 'BUY' | 'SELL';
 export type PaperOrderType = 'MARKET' | 'LIMIT';
@@ -534,6 +559,9 @@ export interface PaperContextValue {
     isTemporary: boolean;
     storageWarning: string | null;
   };
+  cloudSync: CloudSyncState;
+  signInForCloudSync: () => Promise<void>;
+  signOutCloudSync: () => Promise<void>;
   rulesLoaded: boolean;
   rulesStatus: MarketRulesLoadStatus;
   rulesError: string | null;
@@ -591,6 +619,276 @@ export function PaperProvider({
     setRulesState(getMarketRulesState());
     return subscribeMarketRules(setRulesState);
   }, []);
+
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [cloudSync, setCloudSync] = useState<CloudSyncState>({
+    status: 'disconnected',
+    uid: null,
+    email: null,
+    displayName: null,
+    lastSyncedAt: null,
+    error: null,
+  });
+  const cloudReadyRef = useRef(false);
+  const cloudAccountExistsRef = useRef(false);
+  const lastCloudHashRef = useRef<{
+    accountHash: string;
+    positions: Map<string, string>;
+    tradeIds: Set<string>;
+  }>({
+    accountHash: '',
+    positions: new Map(),
+    tradeIds: new Set(),
+  });
+  const accountLatestRef = useRef<PaperAccountData>(account);
+  accountLatestRef.current = account;
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setCloudUser(u);
+      setAuthReady(true);
+      if (!u) {
+        cloudReadyRef.current = false;
+        cloudAccountExistsRef.current = false;
+        lastCloudHashRef.current = { accountHash: '', positions: new Map(), tradeIds: new Set() };
+        setCloudSync({
+          status: 'disconnected',
+          uid: null,
+          email: null,
+          displayName: null,
+          lastSyncedAt: null,
+          error: null,
+        });
+      }
+    });
+    return unsub;
+  }, []);
+
+  const signInForCloudSync = useCallback(async () => {
+    try {
+      setCloudSync((prev) => ({ ...prev, status: 'connecting', error: null }));
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setCloudSync((prev) => ({
+        ...prev,
+        status: 'error',
+        error: err instanceof Error ? err.message : 'Google sign-in failed.',
+      }));
+    }
+  }, []);
+
+  const signOutCloudSync = useCallback(async () => {
+    try {
+      await signOut(auth);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Auth-gated Firestore bootstrap & real-time cross-device listeners
+  useEffect(() => {
+    if (!authReady || !cloudUser) return;
+    const uid = cloudUser.uid;
+    let cancelled = false;
+    let unsubFirestore: (() => void) | null = null;
+
+    setCloudSync({
+      status: 'connecting',
+      uid,
+      email: cloudUser.email,
+      displayName: cloudUser.displayName,
+      lastSyncedAt: null,
+      error: null,
+    });
+
+    (async () => {
+      try {
+        await ensureCloudUserDoc(uid, cloudUser.displayName);
+        if (cancelled) return;
+
+        const exists = await loadCloudPaperExists(uid);
+        if (cancelled) return;
+
+        if (!exists) {
+          const snapshot = accountLatestRef.current;
+          await seedCloudFromLocal(uid, snapshot);
+          if (cancelled) return;
+          lastCloudHashRef.current = {
+            accountHash: buildAccountSyncHash(snapshot),
+            positions: new Map(
+              snapshot.positions.map((p) => [sanitizeFirestoreId(p.id), buildPositionBracketHash(p)])
+            ),
+            tradeIds: new Set(snapshot.trades.map((t) => sanitizeFirestoreId(t.id))),
+          };
+        }
+        cloudAccountExistsRef.current = true;
+
+        unsubFirestore = subscribeCloudPaperState(uid, {
+          onAccount: (data) => {
+            if (cancelled) return;
+            setAccount((prev) => {
+              const merged: PaperAccountData = {
+                ...prev,
+                initialCapital: data.initialCapital,
+                cash: data.cash,
+                totalCyclesRun: data.totalCyclesRun,
+                lastCycleAt: data.lastCycleAt,
+                nextCycleAt: data.nextCycleAt,
+                algo: { ...prev.algo, ...data.algo },
+                guardrailMemory: data.guardrailMemory
+                  ? {
+                      lastStopOutBySide: data.guardrailMemory.lastStopOutBySide || {},
+                      strikeLosses: data.guardrailMemory.strikeLosses || {},
+                      lastOppositeFlip: data.guardrailMemory.lastOppositeFlip || {},
+                    }
+                  : prev.guardrailMemory,
+              };
+              lastCloudHashRef.current.accountHash = buildAccountSyncHash(merged);
+              return merged;
+            });
+            cloudReadyRef.current = true;
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            }));
+          },
+          onPositions: (remotePositions) => {
+            if (cancelled) return;
+            const nextMap = new Map<string, string>();
+            for (const p of remotePositions) {
+              nextMap.set(sanitizeFirestoreId(p.id), buildPositionBracketHash(p));
+            }
+            lastCloudHashRef.current.positions = nextMap;
+            setAccount((prev) => ({ ...prev, positions: remotePositions }));
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            }));
+          },
+          onTrades: (remoteTrades) => {
+            if (cancelled) return;
+            lastCloudHashRef.current.tradeIds = new Set(
+              remoteTrades.map((t) => sanitizeFirestoreId(t.id))
+            );
+            setAccount((prev) => ({ ...prev, trades: remoteTrades }));
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            }));
+          },
+          onError: (err) => {
+            if (cancelled) return;
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'error',
+              error: err instanceof Error ? err.message : 'Cloud sync error',
+            }));
+          },
+        });
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : 'Cloud sync initialization failed.';
+          setCloudSync((prev) => ({ ...prev, status: 'error', error: msg }));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      cloudReadyRef.current = false;
+      if (unsubFirestore) unsubFirestore();
+    };
+  }, [authReady, cloudUser]);
+
+  // Debounced diff-based push from local mutations -> Firestore (no-op when matching snapshot)
+  useEffect(() => {
+    if (!authReady || !cloudUser || !cloudReadyRef.current) return;
+    const uid = cloudUser.uid;
+    const timer = setTimeout(() => {
+      if (!cloudReadyRef.current) return;
+      const run = async () => {
+        try {
+          let didWrite = false;
+
+          const nextAccHash = buildAccountSyncHash(account);
+          if (nextAccHash !== lastCloudHashRef.current.accountHash) {
+            await syncAccountSummaryToCloud(uid, account, !cloudAccountExistsRef.current);
+            cloudAccountExistsRef.current = true;
+            lastCloudHashRef.current.accountHash = nextAccHash;
+            didWrite = true;
+          }
+
+          const currentPosMap = new Map<string, UnifiedPaperPosition>();
+          for (const p of account.positions) {
+            currentPosMap.set(sanitizeFirestoreId(p.id), p);
+          }
+          for (const [id, pos] of currentPosMap.entries()) {
+            const prevHash = lastCloudHashRef.current.positions.get(id);
+            const nextHash = buildPositionBracketHash(pos);
+            if (prevHash === undefined) {
+              await upsertCloudPosition(uid, pos, true);
+              lastCloudHashRef.current.positions.set(id, nextHash);
+              didWrite = true;
+            } else if (prevHash !== nextHash) {
+              await upsertCloudPosition(uid, pos, false);
+              lastCloudHashRef.current.positions.set(id, nextHash);
+              didWrite = true;
+            }
+          }
+          for (const oldId of Array.from(lastCloudHashRef.current.positions.keys())) {
+            if (!currentPosMap.has(oldId)) {
+              await deleteCloudPosition(uid, oldId);
+              lastCloudHashRef.current.positions.delete(oldId);
+              didWrite = true;
+            }
+          }
+
+          const currentTradeIds = new Set<string>();
+          for (const t of account.trades) {
+            const tid = sanitizeFirestoreId(t.id);
+            currentTradeIds.add(tid);
+            if (!lastCloudHashRef.current.tradeIds.has(tid)) {
+              await createCloudTrade(uid, t);
+              lastCloudHashRef.current.tradeIds.add(tid);
+              didWrite = true;
+            }
+          }
+          for (const oldTid of Array.from(lastCloudHashRef.current.tradeIds)) {
+            if (!currentTradeIds.has(oldTid)) {
+              await deleteCloudTrade(uid, oldTid);
+              lastCloudHashRef.current.tradeIds.delete(oldTid);
+              didWrite = true;
+            }
+          }
+
+          if (didWrite) {
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'synced',
+              lastSyncedAt: new Date().toISOString(),
+              error: null,
+            }));
+          }
+        } catch (err) {
+          setCloudSync((prev) => ({
+            ...prev,
+            status: 'error',
+            error: err instanceof Error ? err.message : 'Cloud sync write failed.',
+          }));
+        }
+      };
+      void run();
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [authReady, cloudUser, account]);
 
   const soundRef = useRef(soundSettings);
   soundRef.current = soundSettings;
@@ -1570,6 +1868,9 @@ export function PaperProvider({
     orderDraft,
     setOrderDraft,
     serverSafetyStatus,
+    cloudSync,
+    signInForCloudSync,
+    signOutCloudSync,
     rulesLoaded: rulesState.loaded,
     rulesStatus: rulesState.status,
     rulesError: rulesState.error,

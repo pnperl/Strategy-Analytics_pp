@@ -1,0 +1,301 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ------------------------------------------------------------------
+    // Global Hardened Primitives
+    // ------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function hasParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function optString(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optNullString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optNum(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function optBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isValidSegment(seg) {
+      return seg is string && seg in ['EQUITY', 'INDEX', 'MCX_ENERGY', 'MCX_BULLION', 'MCX_METAL'];
+    }
+
+    // ------------------------------------------------------------------
+    // Validation Blueprints (no resource/diff checks inside helpers)
+    // ------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'displayName', 'createdAt', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        optString(data, 'displayName', 80) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAlgoConfig(algo) {
+      return algo is map &&
+        algo.keys().size() <= 30 &&
+        algo.symbols is list &&
+        algo.symbols.size() <= 20 &&
+        (algo.symbols.size() == 0 || algo.symbols[0] is string) &&
+        algo.enabled is bool &&
+        algo.mode is string && algo.mode in ['fno_ai', 'equity'] &&
+        algo.intervalMinutes is number && algo.intervalMinutes >= 1 && algo.intervalMinutes <= 240 &&
+        algo.lotsPerTrade is number && algo.lotsPerTrade >= 1 && algo.lotsPerTrade <= 25 &&
+        algo.maxOpenPositions is number && algo.maxOpenPositions >= 1 && algo.maxOpenPositions <= 6 &&
+        algo.minConfidencePct is number && algo.minConfidencePct >= 50 && algo.minConfidencePct <= 90 &&
+        algo.maxSlPct is number && algo.maxSlPct >= 6 && algo.maxSlPct <= 25 &&
+        algo.targetPct is number && algo.targetPct >= 12 && algo.targetPct <= 60 &&
+        algo.maxHoldMinutes is number && algo.maxHoldMinutes >= 15 && algo.maxHoldMinutes <= 360 &&
+        algo.allowAutoEntry is bool &&
+        algo.allowAutoExit is bool &&
+        algo.rollExpiryUnder2Dte is bool;
+    }
+
+    function isValidPaperAccount(data) {
+      return data.keys().hasAll(['ownerId', 'initialCapital', 'cash', 'algo', 'totalCyclesRun', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'ownerId', 'initialCapital', 'cash', 'algo', 'guardrailMemory',
+          'totalCyclesRun', 'lastCycleAt', 'nextCycleAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.initialCapital is number && data.initialCapital >= 1000 && data.initialCapital <= 1000000000 &&
+        data.cash is number && data.cash >= -1000000000 && data.cash <= 1000000000 &&
+        isValidAlgoConfig(data.algo) &&
+        (!('guardrailMemory' in data) || (data.guardrailMemory is map && data.guardrailMemory.keys().size() <= 10)) &&
+        data.totalCyclesRun is number && data.totalCyclesRun >= 0 && data.totalCyclesRun <= 10000000 &&
+        optNullString(data, 'lastCycleAt', 40) &&
+        optNullString(data, 'nextCycleAt', 40) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPosition(data) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'symbol', 'side', 'qty', 'entryPrice',
+          'openedAt', 'strategy', 'segment', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'id', 'symbol', 'contractSymbol', 'side', 'qty', 'lots', 'lotSize',
+          'isOption', 'optionType', 'strike', 'expiryIso', 'dteAtEntry', 'entryPrice', 'entrySpot',
+          'sl', 'target', 'openedAt', 'strategy', 'note', 'maxHoldMin', 'segment',
+          'directionNote', 'entryLogic', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.id) &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 40 &&
+        optString(data, 'contractSymbol', 80) &&
+        data.side is string && data.side in ['BUY', 'SELL'] &&
+        data.qty is number && data.qty > 0 && data.qty <= 1000000 &&
+        optNum(data, 'lots') &&
+        optNum(data, 'lotSize') &&
+        optBool(data, 'isOption') &&
+        (!('optionType' in data) || data.optionType == null || (data.optionType is string && data.optionType in ['CE', 'PE'])) &&
+        optNum(data, 'strike') &&
+        optNullString(data, 'expiryIso', 40) &&
+        optNum(data, 'dteAtEntry') &&
+        data.entryPrice is number && data.entryPrice > 0 && data.entryPrice <= 100000000 &&
+        optNum(data, 'entrySpot') &&
+        optNum(data, 'sl') &&
+        optNum(data, 'target') &&
+        data.openedAt is string && data.openedAt.size() >= 1 && data.openedAt.size() <= 40 &&
+        data.strategy is string && data.strategy.size() <= 80 &&
+        optNullString(data, 'note', 300) &&
+        optNum(data, 'maxHoldMin') &&
+        isValidSegment(data.segment) &&
+        optNullString(data, 'directionNote', 400) &&
+        optNullString(data, 'entryLogic', 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTrade(data) {
+      return data.keys().hasAll([
+          'ownerId', 'id', 'symbol', 'side', 'qty', 'entryPrice', 'exitPrice',
+          'grossPnl', 'charges', 'pnl', 'pnlPct', 'openedAt', 'closedAt',
+          'strategy', 'reason', 'segment', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'id', 'positionId', 'symbol', 'contractSymbol', 'side', 'qty', 'lots',
+          'isOption', 'optionType', 'strike', 'entryPrice', 'exitPrice', 'entrySpot', 'exitSpot',
+          'sl', 'target', 'grossPnl', 'charges', 'pnl', 'pnlPct', 'openedAt', 'closedAt',
+          'strategy', 'reason', 'exitTrigger', 'segment', 'dteAtEntry',
+          'directionNote', 'entryLogic', 'exitLogic', 'guardrailNote', 'createdAt'
+        ]) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        isValidId(data.id) &&
+        optNullString(data, 'positionId', 128) &&
+        data.symbol is string && data.symbol.size() >= 1 && data.symbol.size() <= 40 &&
+        optString(data, 'contractSymbol', 80) &&
+        data.side is string && data.side in ['BUY', 'SELL'] &&
+        data.qty is number && data.qty > 0 && data.qty <= 1000000 &&
+        optNum(data, 'lots') &&
+        optBool(data, 'isOption') &&
+        (!('optionType' in data) || data.optionType == null || (data.optionType is string && data.optionType in ['CE', 'PE'])) &&
+        optNum(data, 'strike') &&
+        data.entryPrice is number && data.entryPrice >= 0 &&
+        data.exitPrice is number && data.exitPrice >= 0 &&
+        optNum(data, 'entrySpot') &&
+        optNum(data, 'exitSpot') &&
+        optNum(data, 'sl') &&
+        optNum(data, 'target') &&
+        data.grossPnl is number &&
+        data.charges is number && data.charges >= 0 &&
+        data.pnl is number &&
+        data.pnlPct is number &&
+        data.openedAt is string && data.openedAt.size() <= 40 &&
+        data.closedAt is string && data.closedAt.size() <= 40 &&
+        data.strategy is string && data.strategy.size() <= 80 &&
+        data.reason is string && data.reason.size() <= 200 &&
+        optNullString(data, 'exitTrigger', 120) &&
+        isValidSegment(data.segment) &&
+        optNum(data, 'dteAtEntry') &&
+        optNullString(data, 'directionNote', 400) &&
+        optNullString(data, 'entryLogic', 500) &&
+        optNullString(data, 'exitLogic', 500) &&
+        optNullString(data, 'guardrailNote', 400) &&
+        data.createdAt is timestamp;
+    }
+
+    // ------------------------------------------------------------------
+    // Collection Rules
+    // ------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isOwner(userId) &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
+
+      match /paper/{docId} {
+        allow get: if isSignedIn() && isValidId(userId) && docId == 'account' && isOwner(userId);
+        allow list: if false;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'account' &&
+          isOwner(userId) &&
+          isValidPaperAccount(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          docId == 'account' &&
+          isOwner(userId) &&
+          isValidPaperAccount(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['initialCapital', 'cash', 'algo', 'guardrailMemory', 'totalCyclesRun', 'lastCycleAt', 'nextCycleAt', 'updatedAt']) &&
+          hasParentUser(userId);
+        allow delete: if false;
+      }
+
+      match /positions/{positionId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(positionId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isSignedIn() && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(positionId) &&
+          isOwner(userId) &&
+          isValidPosition(incoming()) &&
+          incoming().id == positionId &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasParentUser(userId);
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(positionId) &&
+          isOwner(userId) &&
+          isValidPosition(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().id == existing().id &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['sl', 'target', 'maxHoldMin', 'note', 'updatedAt']) &&
+          hasParentUser(userId);
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(positionId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid &&
+          hasParentUser(userId);
+      }
+
+      match /trades/{tradeId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(tradeId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow list: if isSignedIn() && isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(tradeId) &&
+          isOwner(userId) &&
+          isValidTrade(incoming()) &&
+          incoming().id == tradeId &&
+          incoming().createdAt == request.time &&
+          hasParentUser(userId);
+        allow update: if false;
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(tradeId) &&
+          isOwner(userId) &&
+          existing().ownerId == request.auth.uid &&
+          hasParentUser(userId);
+      }
+    }
+  }
+}
