@@ -12,6 +12,23 @@ interface KiteStatusPayload {
   checkedAt: string | null;
 }
 
+interface NseMcpEndpointPayload {
+  url: string;
+  available: boolean;
+  latencyMs: number | null;
+  checkedAt: string | null;
+  lastError: string | null;
+}
+
+interface NseMcpStatusPayload {
+  ok?: boolean;
+  enabled: boolean;
+  active: boolean;
+  bhavcopy: NseMcpEndpointPayload;
+  live: NseMcpEndpointPayload;
+  checkedAt: string | null;
+}
+
 export type FeedMode = 'yahoo' | 'groww' | 'flattrade' | 'sample' | 'eod';
 
 interface LiveFeedModalProps {
@@ -45,6 +62,8 @@ export function LiveFeedModal({
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [kiteStatus, setKiteStatus] = useState<KiteStatusPayload | null>(null);
   const [checkingKite, setCheckingKite] = useState(false);
+  const [nseMcpStatus, setNseMcpStatus] = useState<NseMcpStatusPayload | null>(null);
+  const [checkingNseMcp, setCheckingNseMcp] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   const checkKiteStatus = useCallback(async (force = false) => {
@@ -62,9 +81,27 @@ export function LiveFeedModal({
     }
   }, []);
 
+  const checkNseMcpStatus = useCallback(async (force = false) => {
+    setCheckingNseMcp(true);
+    try {
+      const resp = await fetch(`/api/nse-mcp/status${force ? '?force=1' : ''}`, { cache: 'no-store' });
+      if (resp.ok) {
+        const data = (await resp.json()) as NseMcpStatusPayload;
+        setNseMcpStatus(data);
+      }
+    } catch {
+      // ignore fetch errors silently
+    } finally {
+      setCheckingNseMcp(false);
+    }
+  }, []);
+
   useEffect(() => {
-    if (open) void checkKiteStatus(false);
-  }, [open, checkKiteStatus]);
+    if (open) {
+      void checkKiteStatus(false);
+      void checkNseMcpStatus(false);
+    }
+  }, [open, checkKiteStatus, checkNseMcpStatus]);
 
   if (!open) return null;
 
@@ -336,6 +373,63 @@ export function LiveFeedModal({
               </button>
             </div>
           )}
+        </div>
+
+        {/* Official NSE India MCP (Free, Zero Login) */}
+        <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] p-3.5 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Radio className="w-4 h-4 text-emerald-500 shrink-0" />
+              <span className="font-bold text-slate-900 dark:text-slate-100">NSE India MCP (Official — No Login)</span>
+              {nseMcpStatus && (
+                <span
+                  className={`px-1.5 py-0.5 rounded border text-[10px] font-mono-num font-bold ${
+                    !nseMcpStatus.enabled
+                      ? 'bg-slate-200/70 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                      : nseMcpStatus.active
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300'
+                  }`}
+                >
+                  {!nseMcpStatus.enabled ? 'DISABLED' : nseMcpStatus.active ? 'LIVE' : 'FALLBACK'}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              disabled={checkingNseMcp}
+              onClick={() => void checkNseMcpStatus(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-slate-300 dark:border-[#23314c] bg-white dark:bg-[#19253b] text-[11px] font-medium text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${checkingNseMcp ? 'animate-spin' : ''}`} />
+              Check Status
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+            <span>
+              Bhavcopy (5y EOD):{' '}
+              <span className={nseMcpStatus?.bhavcopy.available ? 'text-emerald-600 dark:text-emerald-300 font-semibold' : 'text-slate-500'}>
+                {nseMcpStatus
+                  ? nseMcpStatus.bhavcopy.available
+                    ? `OK (${nseMcpStatus.bhavcopy.latencyMs ?? 0}ms)`
+                    : nseMcpStatus.bhavcopy.lastError || 'Fallback to Yahoo'
+                  : 'Checking…'}
+              </span>
+            </span>
+            <span>
+              CM Live (1m):{' '}
+              <span className={nseMcpStatus?.live.available ? 'text-emerald-600 dark:text-emerald-300 font-semibold' : 'text-slate-500'}>
+                {nseMcpStatus
+                  ? nseMcpStatus.live.available
+                    ? `OK (${nseMcpStatus.live.latencyMs ?? 0}ms)`
+                    : nseMcpStatus.live.lastError || 'Fallback'
+                  : 'Checking…'}
+              </span>
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Feeds Golden Goose daily NSE index &amp; <span className="font-mono-num">INDIA VIX</span> history (auto-fallback to Yahoo for <span className="font-mono-num">SENSEX</span> / 10y / errors) plus <span className="font-mono-num">/api/nse-mcp/overview</span> &amp; corporate actions. Cash market only — Groww stays active for option chains &amp; MCX.
+          </p>
         </div>
 
         {(feedback || lastError) && (

@@ -1,5 +1,6 @@
 import type { DailySpotBar, GoldenGooseRange } from '../src/lib/goldenGooseTypes';
 import { fetchKiteCliDailyBars } from './kiteCliAdapter';
+import { fetchNseMcpDailyBars } from './nseMcpClient';
 
 const ALLOWED_SPOT_SYMBOLS = new Set(['^NSEI', '^NSEBANK', '^BSESN', 'NIFTY_FIN_SERVICE.NS']);
 const ALLOWED_RANGES = new Set<GoldenGooseRange>(['1y', '2y', '5y', '10y']);
@@ -114,7 +115,7 @@ export async function fetchGoldenGooseMarketData(params: {
   }
 
   try {
-    // Primary: Zerodha Kite CLI (only when installed & logged in locally); instant fallback to Yahoo Finance
+    // Tier 1: Zerodha Kite CLI (only when installed & logged in locally)
     const [kiteSpot, kiteVix] = await Promise.all([
       fetchKiteCliDailyBars(symbol, range),
       fetchKiteCliDailyBars(vixSymbol, range),
@@ -125,6 +126,23 @@ export async function fetchGoldenGooseMarketData(params: {
     let vixRows = kiteVix;
     let vixSource = kiteVix?.length ? `Zerodha Kite CLI (${vixSymbol}, ${kiteVix.length}d)` : '';
 
+    // Tier 2: Official NSE Bhavcopy MCP (zero-auth, up to 5y for NSE indices & India VIX)
+    if (!spotRows?.length || !vixRows?.length) {
+      const [mcpSpotSettled, mcpVixSettled] = await Promise.allSettled([
+        spotRows?.length ? Promise.resolve(spotRows) : fetchNseMcpDailyBars(symbol, range),
+        vixRows?.length ? Promise.resolve(vixRows) : fetchNseMcpDailyBars(vixSymbol, range),
+      ]);
+      if (!spotRows?.length && mcpSpotSettled.status === 'fulfilled' && mcpSpotSettled.value?.length) {
+        spotRows = mcpSpotSettled.value;
+        spotSource = `NSE Bhavcopy MCP (${symbol}, ${spotRows.length}d)`;
+      }
+      if (!vixRows?.length && mcpVixSettled.status === 'fulfilled' && mcpVixSettled.value?.length) {
+        vixRows = mcpVixSettled.value;
+        vixSource = `NSE Bhavcopy MCP (${vixSymbol}, ${vixRows.length}d)`;
+      }
+    }
+
+    // Tier 3: Yahoo Finance fallback (handles ^BSESN, 10y, or any temporary NSE MCP failure)
     if (!spotRows?.length || !vixRows?.length) {
       const [spotSettled, vixSettled] = await Promise.allSettled([
         spotRows?.length ? Promise.resolve(spotRows) : fetchYahooDaily(symbol, range),

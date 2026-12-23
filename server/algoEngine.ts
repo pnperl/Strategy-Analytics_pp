@@ -670,16 +670,22 @@ export function checkPriorityExits(params: {
 
 export function pickAlgoCandidate(
   legs: OptionLegQuote[],
-  isLowDte: boolean
+  isLowDte: boolean,
+  filter?: { trend: IntradayTrendResult; bias: 'BULL' | 'BEAR' | 'NEUTRAL' }
 ): OptionLegQuote | null {
   const targetDelta = isLowDte ? 0.63 : 0.56;
   const alive = legs.filter((l) => l.ltp > 0.5);
   const withVol = alive.filter((l) => l.volume > 0);
   const pool = withVol.length ? withVol : alive.filter((l) => l.oi > 0);
   if (!pool.length) return null;
-  return pool
+  const sorted = pool
     .slice()
-    .sort((a, b) => Math.abs(Math.abs(a.delta) - targetDelta) - Math.abs(Math.abs(b.delta) - targetDelta))[0];
+    .sort((a, b) => Math.abs(Math.abs(a.delta) - targetDelta) - Math.abs(Math.abs(b.delta) - targetDelta));
+  if (filter) {
+    const clean = sorted.find((l) => !isWriterWallBlocking(l, filter.trend, filter.bias));
+    if (clean) return clean;
+  }
+  return sorted[0];
 }
 
 export function isWriterWallBlocking(
@@ -694,8 +700,9 @@ export function isWriterWallBlocking(
     (leg.type === 'CE' && trend.trend === 'Bullish' && bias === 'BULL') ||
     (leg.type === 'PE' && trend.trend === 'Bearish' && bias === 'BEAR');
 
-  if (oiChg > 0 && baseOi > 0 && ratio >= 0.2) {
-    return `Strike writer-wall at ${leg.strike} ${leg.type} (OI +${(ratio * 100).toFixed(0)}%)`;
+  const wallThreshold = confirmed ? 0.5 : 0.2;
+  if (oiChg > 0 && baseOi > 0 && ratio >= wallThreshold) {
+    return `Strike writer-wall at ${leg.strike} ${leg.type} (OI +${(ratio * 100).toFixed(0)}%, limit ${(wallThreshold * 100).toFixed(0)}%)`;
   }
   if (!confirmed && ((baseOi > 0 && ratio >= 0.08) || (baseOi <= 0 && oiChg >= 1000))) {
     return `Unconfirmed writer buildup at ${leg.strike} ${leg.type} (+${oiChg})`;
@@ -1275,7 +1282,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   const { isLowDte, effectiveMaxHoldMinutes, effectiveSlCap } = getEffectiveLimits(cfg, chain.dteDays);
   const desiredOptt: 'CE' | 'PE' = direction.bias === 'BEAR' ? 'PE' : 'CE';
   const candidatePool = desiredOptt === 'CE' ? metrics.candidatesCe : metrics.candidatesPe;
-  const candidate = pickAlgoCandidate(candidatePool, isLowDte);
+  const candidate = pickAlgoCandidate(candidatePool, isLowDte, { trend, bias: direction.bias });
 
   const buildDetails = (extra?: Partial<AlgoCycleDetails>): AlgoCycleDetails => {
     const totalOi = metrics.totalCeOi + metrics.totalPeOi;
@@ -1784,7 +1791,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
     const chosen =
       (aiResult.selectedStrike != null
         ? pool.find((l) => Math.abs(l.strike - Number(aiResult.selectedStrike)) < 0.01)
-        : null) || pickAlgoCandidate(pool, isLowDte);
+        : null) || pickAlgoCandidate(pool, isLowDte, { trend, bias: direction.bias });
 
     // Re-enforce EVERY guardrail after AI decision
     const postGuard = checkCooldownsAndGuards({

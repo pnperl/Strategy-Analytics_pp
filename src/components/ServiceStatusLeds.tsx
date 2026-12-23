@@ -33,6 +33,7 @@ interface ServicesPayload {
     brackets: ServiceItem;
     ai: ServiceItem;
     kite?: ServiceItem;
+    nseMcp?: ServiceItem;
   };
 }
 
@@ -172,6 +173,7 @@ export const ServiceStatusLeds: React.FC = () => {
         { key: 'brackets', short: 'B', item: data.services.brackets },
         { key: 'ai', short: 'AI', item: data.services.ai },
         ...(data.services.kite ? [{ key: 'kite', short: 'Z', item: data.services.kite }] : []),
+        ...(data.services.nseMcp ? [{ key: 'nseMcp', short: 'NSE', item: data.services.nseMcp }] : []),
       ]
     : [];
 

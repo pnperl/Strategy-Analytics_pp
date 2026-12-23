@@ -14,6 +14,8 @@ import {
   checkCooldownsAndGuards,
   reconcileAiDecision,
   getEffectiveLimits,
+  pickAlgoCandidate,
+  isWriterWallBlocking,
 } from '../server/algoEngine.ts';
 
 import {
@@ -601,4 +603,54 @@ test('migratePaperAccountState migrates legacy td_paper_trader_v2 settings once 
   assert.equal(migrated.positions[0].id, 'open-1');
   assert.equal(migrated.trades.length, 1);
   assert.equal(migrated.trades[0].id, 't-1');
+});
+
+test('pickAlgoCandidate skips writer-wall strikes; confirmed writer-wall limit is 50%; relaxed minSrBufferPct active', () => {
+  assert.equal(getAlgoSegmentThresholds('NIFTY').minSrBufferPct, 0.2);
+  assert.equal(getAlgoSegmentThresholds('MCX_GOLDM').minSrBufferPct, 0.25);
+  assert.equal(getAlgoSegmentThresholds('MCX_CRUDEOIL').minSrBufferPct, 0.35);
+
+  const bullTrend = { trend: 'Bullish', ema9: 102, ema21: 100, emaGapPct: 0.2, move3hPct: 0.6, rsi14: 58, isStrongTrend: true, barCount: 60 };
+  const sidewaysTrend = { ...bullTrend, trend: 'Sideways', isStrongTrend: false };
+
+  const legWall = {
+    strike: 28300,
+    type: 'CE',
+    contractSymbol: 'FINNIFTY26DEC28300CE',
+    ltp: 200,
+    bid: 199,
+    ask: 201,
+    iv: 14,
+    delta: 0.56,
+    theta: -5,
+    oi: 15600,
+    oiChg: 5600, // base 10000 -> +56% (>= 50% blocks even confirmed)
+    volume: 5000,
+  };
+  const legModerate = {
+    strike: 28250,
+    type: 'CE',
+    contractSymbol: 'FINNIFTY26DEC28250CE',
+    ltp: 240,
+    bid: 239,
+    ask: 241,
+    iv: 14,
+    delta: 0.62,
+    theta: -5,
+    oi: 13500,
+    oiChg: 3500, // base 10000 -> +35% (passes confirmed 50%, blocks unconfirmed)
+    volume: 4000,
+  };
+
+  assert.ok(isWriterWallBlocking(legWall, bullTrend, 'BULL')?.includes('50%'));
+  assert.equal(isWriterWallBlocking(legModerate, bullTrend, 'BULL'), null);
+  assert.ok(isWriterWallBlocking(legModerate, sidewaysTrend, 'BULL')?.includes('20%'));
+
+  // Skips 28300 (+56% wall) and picks 28250 (+35% clean under confirmed trend+bias)
+  const picked = pickAlgoCandidate([legWall, legModerate], false, { trend: bullTrend, bias: 'BULL' });
+  assert.equal(picked?.strike, 28250);
+
+  // When every strike is blocked, falls back to closest delta strike so checklist reports the exact wall
+  const pickedAllBlocked = pickAlgoCandidate([legWall, legModerate], false, { trend: sidewaysTrend, bias: 'BULL' });
+  assert.equal(pickedAllBlocked?.strike, 28300);
 });

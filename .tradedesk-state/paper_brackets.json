@@ -149,10 +149,12 @@
     "d_1f193588703b62ad6144": {
       "trackedPositions": [],
       "pendingTriggers": [],
-      "closedPositionIds": [],
+      "closedPositionIds": [
+        "mxznogrs_2o5vt"
+      ],
       "stalePositionIds": [],
       "missingBracketIds": [],
-      "updatedAt": "2026-12-23T04:11:09.037Z"
+      "updatedAt": "2026-12-23T13:40:30.575Z"
     },
     "d_5ce6c6f41fc952c42aeb": {
       "trackedPositions": [],
@@ -163,7 +165,7 @@
       ],
       "stalePositionIds": [],
       "missingBracketIds": [],
-      "updatedAt": "2026-12-23T09:21:54.314Z"
+      "updatedAt": "2026-12-23T11:56:00.131Z"
     },
     "d_3219d5f11d23dea11d1f": {
       "trackedPositions": [],
@@ -201,7 +203,28 @@
       "stalePositionIds": [],
       "missingBracketIds": [],
       "updatedAt": "2026-12-23T09:11:02.002Z"
+    },
+    "d_680990650cb12110ab6f": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T09:22:33.188Z"
+    },
+    "algo-engine-test-1798026961460-6571": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "pos-sl-1798026961460-6571",
+        "pos-tg-1798026961460-6571",
+        "pos-ts-exit-1798026961460-6571",
+        "pos-ts-hold-1798026961460-6571"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T11:56:01.493Z"
     }
   },
-  "lastCheckAt": "2026-12-23T09:21:52.364Z"
+  "lastCheckAt": "2026-12-23T13:40:24.027Z"
 }

@@ -36,6 +36,12 @@ import {
 import { fetchGoldenGooseMarketData } from './server/goldenGooseMarketData.ts';
 import { getKiteCliStatus, probeKiteCli } from './server/kiteCliAdapter.ts';
 import {
+  fetchNseMcpCorporateActions,
+  fetchNseMcpOverview,
+  getNseMcpStatus,
+  probeNseMcp,
+} from './server/nseMcpClient.ts';
+import {
   generateMarketScan,
   generateTradePlan,
   getAiTelemetry,
@@ -1676,6 +1682,31 @@ app.get('/api/live/kite-status', paperRateLimit, async (req: Request, res: Respo
   res.json({ ok: true, ...status });
 });
 
+app.get('/api/nse-mcp/status', paperRateLimit, async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const status = await probeNseMcp(force);
+  res.json({ ok: true, ...status });
+});
+
+app.get('/api/nse-mcp/overview', paperRateLimit, async (req: Request, res: Response) => {
+  const force = req.query.force === '1' || req.query.force === 'true';
+  const data = await fetchNseMcpOverview(force);
+  res.status(data.ok ? 200 : 502).json(data);
+});
+
+app.get('/api/nse-mcp/corporate-actions', paperRateLimit, async (req: Request, res: Response) => {
+  const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : '';
+  const from = typeof req.query.from === 'string' ? req.query.from : undefined;
+  const to = typeof req.query.to === 'string' ? req.query.to : undefined;
+  const data = await fetchNseMcpCorporateActions(symbol, from, to);
+  if (!data.ok) {
+    const isValidation = data.error === 'Invalid NSE symbol';
+    res.status(isValidation ? 400 : 502).json(data);
+    return;
+  }
+  res.json(data);
+});
+
 // --- Live Rate-Limited News & Economic Calendar ---
 app.get('/api/news', async (req: Request, res: Response) => {
   const force = req.query.force === '1' || req.query.force === 'true';
@@ -1706,6 +1737,7 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
   const brackets = getSafetyNetStatus();
   const ai = getAiTelemetry();
   const kite = getKiteCliStatus();
+  const nseMcp = getNseMcpStatus();
   const market = getIstMarketState();
   const totalAiRpm = ai.models.reduce((acc, m) => acc + (m.rpm || 0), 0);
   const maxCooldown = ai.models.reduce((acc, m) => Math.max(acc, m.cooldownSec || 0), 0);
@@ -1766,6 +1798,21 @@ app.get('/api/services/status', (_req: Request, res: Response) => {
             ? 'Installed — run kite auth login'
             : 'Not installed (Groww/Yahoo active)',
         lastAt: kite.checkedAt,
+        intervalSec: 60,
+      },
+      nseMcp: {
+        label: 'NSE India MCP',
+        status: !nseMcp.enabled
+          ? 'standby'
+          : nseMcp.active
+            ? 'live'
+            : nseMcp.checkedAt
+              ? 'degraded'
+              : 'standby',
+        detail: !nseMcp.enabled
+          ? 'Disabled (NSE_MCP_ENABLED=0)'
+          : `Bhavcopy ${nseMcp.bhavcopy.available ? `OK ${nseMcp.bhavcopy.latencyMs ?? 0}ms` : 'fallback'} · CM Live ${nseMcp.live.available ? `OK ${nseMcp.live.latencyMs ?? 0}ms` : 'fallback'}`,
+        lastAt: nseMcp.checkedAt,
         intervalSec: 60,
       },
     },
@@ -2011,6 +2058,7 @@ async function start() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[TradeDesk] Server running on http://localhost:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
     void probeKiteCli(false);
+    void probeNseMcp(false);
   });
 }
 
