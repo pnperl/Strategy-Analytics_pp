@@ -14,7 +14,7 @@ import {
   type NormalizedOptionChain,
   type OptionLegQuote,
 } from './alternateFeeds';
-import { loadEffectiveMarketRules } from './marketRules';
+import { loadEffectiveMarketRules, syncRuntimeHolidaysFromCalendar } from './marketRules';
 import {
   calcEMA,
   calcRSI,
@@ -377,17 +377,17 @@ export function computeIntradayTrend(
       : dayPct;
 
   let trend: 'Bullish' | 'Bearish' | 'Sideways' = 'Sideways';
-  if (
-    (emaGapPct !== null && emaGapPct >= th.emaMin && move3hPct >= th.chg3hMin) ||
-    dayPct >= th.dayMin ||
-    move3hPct >= th.strong3h
-  ) {
+  if (move3hPct <= -th.strong3h) {
+    trend = 'Bearish';
+  } else if (move3hPct >= th.strong3h) {
     trend = 'Bullish';
-  } else if (
-    (emaGapPct !== null && emaGapPct <= -th.emaMin && move3hPct <= -th.chg3hMin) ||
-    dayPct <= -th.dayMin ||
-    move3hPct <= -th.strong3h
-  ) {
+  } else if (emaGapPct !== null && emaGapPct >= th.emaMin && move3hPct >= th.chg3hMin) {
+    trend = 'Bullish';
+  } else if (emaGapPct !== null && emaGapPct <= -th.emaMin && move3hPct <= -th.chg3hMin) {
+    trend = 'Bearish';
+  } else if (dayPct >= th.dayMin && move3hPct > 0) {
+    trend = 'Bullish';
+  } else if (dayPct <= -th.dayMin && move3hPct < 0) {
     trend = 'Bearish';
   }
 
@@ -485,6 +485,113 @@ export function getEffectiveLimits(config: AlgoEvaluateConfigInput, dte: number)
     : config.maxHoldMinutes;
   const effectiveSlCap = isLowDte ? Math.min(config.maxSlPct, 10) : config.maxSlPct;
   return { isLowDte, effectiveMaxHoldMinutes, effectiveSlCap };
+}
+
+export function computePositionDte(
+  expiryIso: string | undefined,
+  fallbackDte: number,
+  nowMs: number,
+  marketGroup: 'INDEX' | 'MCX'
+): number {
+  const raw = String(expiryIso || '').trim();
+  if (!raw) return fallbackDte;
+  let expMs = NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const closeTime = marketGroup === 'MCX' ? '23:30:00+05:30' : '15:30:00+05:30';
+    expMs = Date.parse(`${raw}T${closeTime}`);
+  } else {
+    expMs = Date.parse(raw);
+  }
+  if (!Number.isFinite(expMs)) return fallbackDte;
+  return Math.max(0, (expMs - nowMs) / 86_400_000);
+}
+
+export function getCandleEntryBlockReason(params: {
+  candles15mFailed: boolean;
+  candles15mError?: unknown;
+  barCount: number;
+  trend: IntradayTrendResult;
+}): string | null {
+  if (params.candles15mFailed) {
+    const detail =
+      params.candles15mError instanceof Error
+        ? params.candles15mError.message
+        : params.candles15mError
+          ? String(params.candles15mError)
+          : 'fetch failed';
+    return `15m candles failed (${detail}) — entries disabled`;
+  }
+  if (params.barCount < 30) {
+    return `Insufficient 15m candles (${params.barCount} < 30 bars) — entries disabled`;
+  }
+  if (params.trend.rsi14 === null || params.trend.ema9 === null || params.trend.ema21 === null) {
+    return '15m indicators unavailable (RSI or EMA is null) — entries disabled';
+  }
+  return null;
+}
+
+export function evaluatePositionFastPath(params: {
+  position: AlgoOpenPositionInput;
+  ltp: number;
+  nearChainDteDays: number;
+  marketGroup: 'INDEX' | 'MCX';
+  config: AlgoEvaluateConfigInput;
+  isEodSquareOff: boolean;
+  trend: IntradayTrendResult;
+  directionBias: 'BULL' | 'BEAR' | 'NEUTRAL';
+  nowMs?: number;
+}):
+  | { action: 'EXIT_POSITION'; exitCheck: NonNullable<ReturnType<typeof checkPriorityExits>>; posDte: number }
+  | { action: 'HOLD_POSITION'; reason: string; posDte: number }
+  | { action: 'NEEDS_AI'; posDte: number } {
+  const nowMs = params.nowMs ?? Date.now();
+  const posDte = computePositionDte(
+    params.position.expiryIso,
+    params.nearChainDteDays,
+    nowMs,
+    params.marketGroup
+  );
+  const exitCheck = checkPriorityExits({
+    position: params.position,
+    ltp: params.ltp,
+    dte: posDte,
+    config: params.config,
+    isEodSquareOff: params.isEodSquareOff,
+    nowMs,
+  });
+  if (exitCheck) {
+    return { action: 'EXIT_POSITION', exitCheck, posDte };
+  }
+
+  const { effectiveMaxHoldMinutes } = getEffectiveLimits(params.config, posDte);
+  const heldMinutes = Math.max(0, (nowMs - Date.parse(params.position.openedAt)) / 60_000);
+  const pnlPct =
+    params.position.entryPrice > 0
+      ? params.position.side === 'BUY'
+        ? ((params.ltp - params.position.entryPrice) / params.position.entryPrice) * 100
+        : ((params.position.entryPrice - params.ltp) / params.position.entryPrice) * 100
+      : 0;
+  const oppositeTrend =
+    (params.position.optionType === 'CE' && params.trend.trend === 'Bearish') ||
+    (params.position.optionType === 'PE' && params.trend.trend === 'Bullish');
+  const thesisWeakened =
+    (params.position.optionType === 'CE' && params.directionBias === 'BEAR') ||
+    (params.position.optionType === 'PE' && params.directionBias === 'BULL') ||
+    oppositeTrend;
+  const nearBracketEdge =
+    pnlPct <= -6 || pnlPct >= params.config.targetPct * 0.72 || heldMinutes >= effectiveMaxHoldMinutes * 0.65;
+  const earlyChurnGrace = heldMinutes < 12 && pnlPct > -6 && !oppositeTrend;
+
+  if (!params.config.allowAutoExit || earlyChurnGrace || (!thesisWeakened && !nearBracketEdge)) {
+    const holdReason = !params.config.allowAutoExit
+      ? 'Auto-exit disabled — holding position'
+      : earlyChurnGrace
+        ? `12m early-churn grace (${Math.round(heldMinutes)}m held, P&L ${pnlPct.toFixed(1)}%)`
+        : `Thesis intact & away from bracket edge (P&L ${pnlPct.toFixed(1)}%, held ${Math.round(heldMinutes)}m)`;
+    return { action: 'HOLD_POSITION', reason: holdReason, posDte };
+  }
+
+  return { action: 'NEEDS_AI', posDte };
 }
 
 export function checkPriorityExits(params: {
@@ -794,7 +901,10 @@ export function reconcileAiDecision(params: {
   config: AlgoEvaluateConfigInput;
   dte: number;
   fallbackLeg: OptionLegQuote | null;
-}): { slPct: number; targetPct: number; decision: AlgoDecision } {
+  bias?: 'BULL' | 'BEAR' | 'NEUTRAL';
+  trend?: 'Bullish' | 'Bearish' | 'Sideways';
+  engineConfidencePct?: number;
+}): { slPct: number; targetPct: number; decision: AlgoDecision; overrideReason: string | null } {
   const { isLowDte, effectiveSlCap } = getEffectiveLimits(params.config, params.dte);
   const rawSl = Number.isFinite(params.ai.slPct) ? params.ai.slPct : effectiveSlCap;
   // Override #4: SL floor is 8% (clamped up to effectiveSlCap if cap < 8)
@@ -807,10 +917,37 @@ export function reconcileAiDecision(params: {
   const targetPct = Number(Math.max(minTarget, Math.min(maxTarget, rawTarget)).toFixed(1));
 
   let decision = params.ai.decision;
-  if ((decision === 'ENTER_BUY_CE' || decision === 'ENTER_BUY_PE') && !params.fallbackLeg) {
-    decision = 'WAIT';
+  let overrideReason: string | null = null;
+
+  if (decision === 'ENTER_BUY_CE' || decision === 'ENTER_BUY_PE') {
+    const aiConf = Number(params.ai.confidencePct);
+    if (!params.fallbackLeg) {
+      decision = 'WAIT';
+      overrideReason = 'No liquid option contract candidate';
+    } else if (decision === 'ENTER_BUY_CE' && params.bias && params.bias !== 'BULL') {
+      decision = 'WAIT';
+      overrideReason = `AI CE blocked: scored bias is ${params.bias} (must be BULL)`;
+    } else if (decision === 'ENTER_BUY_PE' && params.bias && params.bias !== 'BEAR') {
+      decision = 'WAIT';
+      overrideReason = `AI PE blocked: scored bias is ${params.bias} (must be BEAR)`;
+    } else if (decision === 'ENTER_BUY_CE' && params.trend === 'Bearish') {
+      decision = 'WAIT';
+      overrideReason = 'AI CE blocked: against Bearish intraday trend';
+    } else if (decision === 'ENTER_BUY_PE' && params.trend === 'Bullish') {
+      decision = 'WAIT';
+      overrideReason = 'AI PE blocked: against Bullish intraday trend';
+    } else if (!Number.isFinite(aiConf) || aiConf < params.config.minConfidencePct) {
+      decision = 'WAIT';
+      overrideReason = `AI confidence ${Number.isFinite(aiConf) ? aiConf : 0}% < min ${params.config.minConfidencePct}%`;
+    } else if (
+      params.engineConfidencePct !== undefined &&
+      params.engineConfidencePct < params.config.minConfidencePct
+    ) {
+      decision = 'WAIT';
+      overrideReason = `Engine confidence ${params.engineConfidencePct}% < min ${params.config.minConfidencePct}%`;
+    }
   }
-  return { slPct, targetPct, decision };
+  return { slPct, targetPct, decision, overrideReason };
 }
 
 // ============================================================ AI Call with Failover & 120s WAIT/HOLD Cache
@@ -1015,8 +1152,9 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   }
 
   const sym = allowed.id;
+  syncRuntimeHolidaysFromCalendar();
   const feedMode: FeedMode = req.mode === 'sample' ? 'sample' : req.mode === 'yahoo' ? 'yahoo' : 'groww';
-  const session = getMarketSession(allowed.marketGroup, new Date(nowMs));
+  const session = getMarketSession(allowed.marketGroup, new Date(nowMs), getFnoSpec(sym).exchange);
   const cfg: AlgoEvaluateConfigInput = {
     ...req.config,
     lotsPerTrade: Math.max(1, Math.min(25, Math.round(req.config.lotsPerTrade || 1))),
@@ -1116,6 +1254,12 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   const candles15m = c15.status === 'fulfilled' ? c15.value.candles : [];
   const candles60m = c60.status === 'fulfilled' ? c60.value.candles : [];
   const trend = computeIntradayTrend(sym, chain.dayChgPct, candles15m);
+  const candleEntryBlockReason = getCandleEntryBlockReason({
+    candles15mFailed: c15.status === 'rejected',
+    candles15mError: c15.status === 'rejected' ? c15.reason : undefined,
+    barCount: candles15m.length,
+    trend,
+  });
   const spec = getFnoSpec(sym);
   const sr = computeVerifiedMultiTfSr(
     chain.spot,
@@ -1144,20 +1288,24 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   );
   const openPos = symPositions[0] || null;
 
-  // Step 7: Deterministic priority exits (0 tokens, before AI)
+  // Step 7 & Step 8: Deterministic priority exits & HOLD fast-path (using position's own expiryIso DTE)
   if (openPos) {
     const posQuote = positionUpdates[openPos.contractSymbol];
     const posLtp = posQuote?.ltp ?? null;
     if (posLtp && posLtp > 0) {
-      const exitCheck = checkPriorityExits({
+      const fp = evaluatePositionFastPath({
         position: openPos,
         ltp: posLtp,
-        dte: nearChain.dteDays,
+        nearChainDteDays: nearChain.dteDays,
+        marketGroup: allowed.marketGroup,
         config: cfg,
         isEodSquareOff: session.isEodSquareOff,
+        trend,
+        directionBias: direction.bias,
         nowMs,
       });
-      if (exitCheck) {
+      if (fp.action === 'EXIT_POSITION') {
+        const exitCheck = fp.exitCheck;
         algoFastPathSkips++;
         // Step 12 quote refresh before returning EXIT_POSITION
         let exitPx = posLtp;
@@ -1215,33 +1363,9 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
         };
       }
 
-      // Step 8: Zero-token HOLD_POSITION fast-path
-      const { effectiveMaxHoldMinutes } = getEffectiveLimits(cfg, nearChain.dteDays);
-      const heldMinutes = Math.max(0, (nowMs - Date.parse(openPos.openedAt)) / 60_000);
-      const pnlPct =
-        openPos.entryPrice > 0
-          ? openPos.side === 'BUY'
-            ? ((posLtp - openPos.entryPrice) / openPos.entryPrice) * 100
-            : ((openPos.entryPrice - posLtp) / openPos.entryPrice) * 100
-          : 0;
-      const oppositeTrend =
-        (openPos.optionType === 'CE' && trend.trend === 'Bearish') ||
-        (openPos.optionType === 'PE' && trend.trend === 'Bullish');
-      const thesisWeakened =
-        (openPos.optionType === 'CE' && direction.bias === 'BEAR') ||
-        (openPos.optionType === 'PE' && direction.bias === 'BULL') ||
-        oppositeTrend;
-      const nearBracketEdge =
-        pnlPct <= -6 || pnlPct >= cfg.targetPct * 0.72 || heldMinutes >= effectiveMaxHoldMinutes * 0.65;
-      const earlyChurnGrace = heldMinutes < 12 && pnlPct > -6 && !oppositeTrend;
-
-      if (!cfg.allowAutoExit || earlyChurnGrace || (!thesisWeakened && !nearBracketEdge)) {
+      if (fp.action === 'HOLD_POSITION') {
         algoFastPathSkips++;
-        const holdReason = !cfg.allowAutoExit
-          ? 'Auto-exit disabled — holding position'
-          : earlyChurnGrace
-            ? `12m early-churn grace (${Math.round(heldMinutes)}m held, P&L ${pnlPct.toFixed(1)}%)`
-            : `Thesis intact & away from bracket edge (P&L ${pnlPct.toFixed(1)}%, held ${Math.round(heldMinutes)}m)`;
+        const holdReason = fp.reason;
         return {
           ok: true,
           symbol: sym,
@@ -1277,6 +1401,34 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
   const candidate = pickAlgoCandidate(candidatePool, isLowDte);
 
   if (!openPos) {
+    if (candleEntryBlockReason) {
+      algoFastPathSkips++;
+      return {
+        ok: true,
+        symbol: sym,
+        spot: chain.spot,
+        dayPct: chain.dayChgPct,
+        expiry: chain.expiry,
+        expiryLabel: chain.expiryLabel,
+        dte: chain.dteDays,
+        pcr: metrics.pcr,
+        maxPain: metrics.maxPain,
+        bias: direction.bias,
+        confidencePct: direction.confidencePct,
+        decision: 'WAIT',
+        marketSummary: `WAIT: ${candleEntryBlockReason}`,
+        directionNote: direction.directionNote,
+        guardrailReason: candleEntryBlockReason,
+        model: 'deterministic-fast-path',
+        tokenFree: true,
+        sourceLabel: chain.sourceLabel,
+        synthetic: isEstimateOrSynthetic,
+        updatedAt: chain.updatedAt,
+        checklist: [{ rule: '15m Candles', status: 'FAIL', detail: candleEntryBlockReason }],
+        positionUpdates,
+      };
+    }
+
     const preGuard = checkCooldownsAndGuards({
       symbol: sym,
       spot: chain.spot,
@@ -1455,7 +1607,37 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
     config: cfg,
     dte: chain.dteDays,
     fallbackLeg: candidate,
+    bias: direction.bias,
+    trend: trend.trend,
+    engineConfidencePct: direction.confidencePct,
   });
+
+  if (reconciled.overrideReason && !openPos) {
+    return {
+      ok: true,
+      symbol: sym,
+      spot: chain.spot,
+      dayPct: chain.dayChgPct,
+      expiry: chain.expiry,
+      expiryLabel: chain.expiryLabel,
+      dte: chain.dteDays,
+      pcr: metrics.pcr,
+      maxPain: metrics.maxPain,
+      bias: direction.bias,
+      confidencePct: Number.isFinite(aiResult.confidencePct) ? aiResult.confidencePct : direction.confidencePct,
+      decision: 'WAIT',
+      marketSummary: `WAIT: ${reconciled.overrideReason}`,
+      directionNote: direction.directionNote,
+      guardrailReason: reconciled.overrideReason,
+      model: modelUsed,
+      tokenFree: false,
+      sourceLabel: chain.sourceLabel,
+      synthetic: isEstimateOrSynthetic,
+      updatedAt: chain.updatedAt,
+      checklist: [{ rule: 'Post-AI Guard', status: 'FAIL', detail: reconciled.overrideReason }],
+      positionUpdates,
+    };
+  }
 
   if (reconciled.decision === 'EXIT_POSITION' && openPos && cfg.allowAutoExit) {
     const posQuote = positionUpdates[openPos.contractSymbol];
@@ -1515,7 +1697,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
     }
   }
 
-  if (reconciled.decision === 'ENTER_BUY_CE' || reconciled.decision === 'ENTER_BUY_PE') {
+  if ((reconciled.decision === 'ENTER_BUY_CE' || reconciled.decision === 'ENTER_BUY_PE') && !candleEntryBlockReason) {
     const optt: 'CE' | 'PE' = reconciled.decision === 'ENTER_BUY_CE' ? 'CE' : 'PE';
     const pool = optt === 'CE' ? metrics.candidatesCe : metrics.candidatesPe;
     const chosen =

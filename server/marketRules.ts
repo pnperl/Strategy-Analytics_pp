@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getStorageAdapter, getStorageStatus } from './storage';
+import {
+  setRuntimeHolidays,
+  type ExchangeHoliday,
+  type McxHoliday,
+} from '../src/lib/fnoCore';
 
 export interface MarketRuleRow {
   key: string;
@@ -17,7 +22,8 @@ export interface MarketRulesConfig {
   schemaVersion: number;
   description?: string;
   groups: Record<string, MarketRuleRow[]>;
-  exchangeHolidays: Array<{ date: string; name: string; exchange?: string }>;
+  exchangeHolidays: ExchangeHoliday[];
+  mcxHolidays?: McxHoliday[];
   calendarEventsFile?: string;
 }
 
@@ -27,8 +33,51 @@ export interface RuleStatusAnnotation {
 }
 
 const DEFAULT_RULES_PATH = path.resolve(process.cwd(), 'config/market-rules.json');
+const DEFAULT_CALENDAR_PATH = path.resolve(process.cwd(), 'config/calendar-events.json');
 const RULES_OVERRIDE_KEY = 'rules_override';
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function loadCalendarHolidays(calendarFile = DEFAULT_CALENDAR_PATH): {
+  exchangeHolidays: ExchangeHoliday[];
+  mcxHolidays: McxHoliday[];
+} {
+  try {
+    const resolved = path.isAbsolute(calendarFile)
+      ? calendarFile
+      : path.resolve(process.cwd(), calendarFile);
+    const raw = JSON.parse(fs.readFileSync(resolved, 'utf8')) as Record<string, unknown>;
+    const exchangeHolidays = Array.isArray(raw.exchangeHolidays)
+      ? (raw.exchangeHolidays as ExchangeHoliday[]).filter(
+          (h) => h && isValidIsoDate(h.date) && typeof h.name === 'string'
+        )
+      : [];
+    const mcxHolidays = Array.isArray(raw.mcxHolidays)
+      ? (raw.mcxHolidays as McxHoliday[]).filter(
+          (h) =>
+            h &&
+            isValidIsoDate(h.date) &&
+            typeof h.name === 'string' &&
+            typeof h.morningClosed === 'boolean' &&
+            typeof h.eveningClosed === 'boolean'
+        )
+      : [];
+    return { exchangeHolidays, mcxHolidays };
+  } catch {
+    return { exchangeHolidays: [], mcxHolidays: [] };
+  }
+}
+
+export function syncRuntimeHolidaysFromCalendar(calendarFile = DEFAULT_CALENDAR_PATH): {
+  exchangeHolidays: ExchangeHoliday[];
+  mcxHolidays: McxHoliday[];
+} {
+  const cal = loadCalendarHolidays(calendarFile);
+  setRuntimeHolidays(cal);
+  return cal;
+}
+
+// Immediately populate server-side runtime holidays on module import (server + tests).
+syncRuntimeHolidaysFromCalendar();
 
 let cachedOverride: MarketRulesConfig | null = null;
 let hasCachedOverride = false;
@@ -114,6 +163,17 @@ export function validateMarketRules(cfg: unknown): { ok: true; data: MarketRules
       )
     : [];
 
+  const mcxHolidays = Array.isArray(obj.mcxHolidays)
+    ? (obj.mcxHolidays as McxHoliday[]).filter(
+        (h) =>
+          h &&
+          isValidIsoDate(h.date) &&
+          typeof h.name === 'string' &&
+          typeof h.morningClosed === 'boolean' &&
+          typeof h.eveningClosed === 'boolean'
+      )
+    : undefined;
+
   return {
     ok: true,
     data: {
@@ -121,6 +181,7 @@ export function validateMarketRules(cfg: unknown): { ok: true; data: MarketRules
       description: typeof obj.description === 'string' ? obj.description : undefined,
       groups: cleanGroups,
       exchangeHolidays: holidays,
+      ...(mcxHolidays ? { mcxHolidays } : {}),
       calendarEventsFile: typeof obj.calendarEventsFile === 'string' ? obj.calendarEventsFile : 'config/calendar-events.json',
     },
   };
@@ -159,7 +220,17 @@ export function loadEffectiveMarketRules(): {
   staleness: Record<string, RuleStatusAnnotation>;
 } {
   const base = loadDefaultMarketRules();
-  const rules = mergeMarketRules(base, cachedOverride);
+  const calHolidays = syncRuntimeHolidaysFromCalendar(base.calendarEventsFile || DEFAULT_CALENDAR_PATH);
+  const baseWithCal: MarketRulesConfig = {
+    ...base,
+    exchangeHolidays: calHolidays.exchangeHolidays.length ? calHolidays.exchangeHolidays : base.exchangeHolidays,
+    mcxHolidays: calHolidays.mcxHolidays,
+  };
+  const rules = mergeMarketRules(baseWithCal, cachedOverride);
+  setRuntimeHolidays({
+    exchangeHolidays: rules.exchangeHolidays,
+    mcxHolidays: rules.mcxHolidays || calHolidays.mcxHolidays,
+  });
   const storage = getStorageStatus();
   const today = new Date(Date.now() + 19_800_000).toISOString().slice(0, 10);
   const todayMs = Date.parse(`${today}T00:00:00Z`);

@@ -3,7 +3,7 @@
 // NEVER reset the timer. Persists nextCycleAt across reloads via PaperContext.
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { getAuthHeaders } from '../lib/authClient';
+import { authFetch } from '../lib/authClient';
 import {
   getFnoSpec,
   getIstParts,
@@ -254,10 +254,9 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
         }
 
         try {
-          const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-          const resp = await fetch('/api/algo/evaluate', {
+          const resp = await authFetch('/api/algo/evaluate', {
             method: 'POST',
-            headers,
+            headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               symbol: sym,
               mode: feedMode,

@@ -132,6 +132,19 @@
       "stalePositionIds": [],
       "missingBracketIds": [],
       "updatedAt": "2026-12-22T17:00:42.645Z"
+    },
+    "algo-engine-test-1797996872459-9459": {
+      "trackedPositions": [],
+      "pendingTriggers": [],
+      "closedPositionIds": [
+        "pos-sl-1797996872459-9459",
+        "pos-tg-1797996872459-9459",
+        "pos-ts-exit-1797996872459-9459",
+        "pos-ts-hold-1797996872459-9459"
+      ],
+      "stalePositionIds": [],
+      "missingBracketIds": [],
+      "updatedAt": "2026-12-23T03:34:32.500Z"
     }
   },
   "lastCheckAt": "2026-12-22T06:00:14.000Z"

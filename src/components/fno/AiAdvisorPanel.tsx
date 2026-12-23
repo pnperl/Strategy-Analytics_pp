@@ -14,7 +14,7 @@ import {
 } from '../../lib/fnoCore';
 import type { PaperOrderDraft } from '../../context/PaperContext';
 import { exportCsv, exportJson, exportTextReport } from '../../lib/exportUtils';
-import { getAuthHeaders } from '../../lib/authClient';
+import { authFetch } from '../../lib/authClient';
 
 interface AiTelemetry {
   configured: boolean;
@@ -95,8 +95,7 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
 
   const fetchTelemetry = async () => {
     try {
-      const headers = await getAuthHeaders();
-      const resp = await fetch('/api/ai/telemetry', { headers });
+      const resp = await authFetch('/api/ai/telemetry');
       if (resp.ok) setTelemetry(await resp.json());
     } catch {
       // ignore
@@ -126,10 +125,9 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
     setLoadingPlan(true);
     setError(null);
     try {
-      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-      const resp = await fetch('/api/ai/trade-plan', {
+      const resp = await authFetch('/api/ai/trade-plan', {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           symbol: chain.symbol,
           spot: chain.spot,
@@ -212,10 +210,9 @@ export const AiAdvisorPanel: React.FC<AiAdvisorPanelProps> = ({
         throw new Error('No fresh live quotes (<=60s in market hours) available for AI market scan.');
       }
 
-      const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-      const resp = await fetch('/api/ai/market-scan', {
+      const resp = await authFetch('/api/ai/market-scan', {
         method: 'POST',
-        headers,
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items, synthetic: false }),
       });
       const data = await resp.json();

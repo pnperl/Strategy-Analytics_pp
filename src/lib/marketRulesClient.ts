@@ -1,4 +1,10 @@
-import { FNO_SYMBOL_MAP, setRuntimeMarketRules } from './fnoCore';
+import {
+  FNO_SYMBOL_MAP,
+  setRuntimeHolidays,
+  setRuntimeMarketRules,
+  type ExchangeHoliday,
+  type McxHoliday,
+} from './fnoCore';
 
 export interface MarketRuleRow {
   key: string;
@@ -15,7 +21,8 @@ export interface MarketRulesConfig {
   schemaVersion: number;
   description?: string;
   groups: Record<string, MarketRuleRow[]>;
-  exchangeHolidays: Array<{ date: string; name: string; exchange?: string; source?: string }>;
+  exchangeHolidays: ExchangeHoliday[];
+  mcxHolidays?: McxHoliday[];
   calendarEventsFile?: string;
 }
 
@@ -132,6 +139,10 @@ export function applyMarketRulesToRuntime(
   warnings: ConfigAuditWarning[] = []
 ): void {
   setRuntimeMarketRules(rules);
+  setRuntimeHolidays({
+    exchangeHolidays: rules.exchangeHolidays,
+    mcxHolidays: rules.mcxHolidays,
+  });
 
   // Sync index & MCX lot sizes / strike steps strictly from /api/config/rules
   const today = new Date().toISOString().slice(0, 10);

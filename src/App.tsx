@@ -35,6 +35,13 @@ import {
   subscribeMarketRules,
   type MarketRulesRuntimeState,
 } from './lib/marketRulesClient';
+import {
+  getAuthStatus,
+  probeAuthStatus,
+  submitAccessPasscode,
+  subscribeAuthStatus,
+  type AuthClientStatus,
+} from './lib/authClient';
 import { DataQualityBadge, deriveDataQualityLevel } from './components/DataQualityBadge';
 import { FnoHubView } from './components/fno/FnoHubView';
 import { PositionRail } from './components/fno/PositionRail';
@@ -231,6 +238,9 @@ export default function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [quoteTickVersion, setQuoteTickVersion] = useState(0);
   const [rulesRuntime, setRulesRuntime] = useState<MarketRulesRuntimeState>(() => getMarketRulesState());
+  const [authState, setAuthState] = useState<AuthClientStatus>(() => getAuthStatus());
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [passcodeSubmitting, setPasscodeSubmitting] = useState(false);
 
   const syncTickersFromEngine = useCallback(() => {
     const TD = window.TD;
@@ -475,6 +485,13 @@ export default function App() {
   useEffect(() => {
     const unsub = subscribeMarketRules(setRulesRuntime);
     fetchAndApplyMarketRules().catch(() => {});
+    return unsub;
+  }, []);
+
+  // Check whether server requires APP_ACCESS_TOKEN for sessions
+  useEffect(() => {
+    const unsub = subscribeAuthStatus(setAuthState);
+    probeAuthStatus().catch(() => {});
     return unsub;
   }, []);
 
@@ -1130,6 +1147,42 @@ export default function App() {
             <div className="max-w-[1540px] mx-auto mb-3 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 text-xs text-amber-800 dark:text-amber-200">
               Config audit warning: {rulesRuntime.warnings.filter((w) => w.type === 'stale_verified').length} rule/calendar value(s) have not been verified in over 90 days. Review on the Market Rules page.
             </div>
+          )}
+
+          {/* Optional Access Passcode Prompt (only when APP_ACCESS_TOKEN is set on server) */}
+          {authState.requiresAccessToken && !authState.authenticated && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setPasscodeSubmitting(true);
+                const r = await submitAccessPasscode(passcodeInput);
+                if (r.ok) setPasscodeInput('');
+                setPasscodeSubmitting(false);
+              }}
+              className="max-w-[1540px] mx-auto mb-3 rounded-lg border border-amber-500/60 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-100"
+            >
+              <span className="font-semibold">
+                Access passcode required for AI Advisor, Algo &amp; Paper Bracket Sync
+                {authState.error ? ` — ${authState.error}` : ''}
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  type="password"
+                  value={passcodeInput}
+                  onChange={(e) => setPasscodeInput(e.target.value)}
+                  placeholder="Enter access passcode"
+                  autoComplete="off"
+                  className="px-2.5 py-1 rounded-md border border-amber-500/40 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={passcodeSubmitting || !passcodeInput.trim()}
+                  className="px-3 py-1 rounded-md bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 text-[11px] font-bold cursor-pointer"
+                >
+                  {passcodeSubmitting ? 'Checking...' : 'Unlock'}
+                </button>
+              </div>
+            </form>
           )}
 
           {/* React-owned F&O / MCX Desk Hub */}

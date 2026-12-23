@@ -21,7 +21,7 @@ import {
   saveSoundSettings,
   triggerAlert,
 } from '../lib/soundAlerts';
-import { getAuthHeaders } from '../lib/authClient';
+import { authFetch } from '../lib/authClient';
 import {
   getMarketRulesState,
   subscribeMarketRules,
@@ -801,7 +801,7 @@ export function PaperProvider({
       reason: string,
       exitLogic?: string,
       guardrailNote?: string,
-      exitMeta?: { exitSpot?: number; exitIv?: number | null; exitTrigger?: AlgoExitTrigger }
+      exitMeta?: { exitSpot?: number; exitIv?: number | null; exitTrigger?: AlgoExitTrigger; closedAt?: string }
     ): { next: PaperAccountData; trade: UnifiedPaperTrade | null } => {
       // Idempotency: ensure one position closes at most once even across client/server races
       if (closedIdsRef.current.has(pos.id) || !prev.positions.some((p) => p.id === pos.id)) {
@@ -825,8 +825,9 @@ export function PaperProvider({
       const netPnl = grossPnl - charges;
       const pnlPct = entryNotional > 0 ? (netPnl / entryNotional) * 100 : 0;
       const exitSpot = exitMeta?.exitSpot ?? getUnderlyingSpot(pos.symbol) ?? undefined;
-      const nowIso = new Date().toISOString();
-      const nowMs = Date.now();
+      const triggerMs = exitMeta?.closedAt ? Date.parse(exitMeta.closedAt) : NaN;
+      const nowMs = Number.isFinite(triggerMs) ? triggerMs : Date.now();
+      const nowIso = Number.isFinite(triggerMs) ? new Date(triggerMs).toISOString() : new Date().toISOString();
 
       const trade: UnifiedPaperTrade = {
         id: uid(),
@@ -1416,10 +1417,9 @@ export function PaperProvider({
   useEffect(() => {
     const sync = async () => {
       try {
-        const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
-        const resp = await fetch('/api/paper/sync', {
+        const resp = await authFetch('/api/paper/sync', {
           method: 'POST',
-          headers,
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             positions: account.positions.map((p) => ({
               id: p.id,
@@ -1479,7 +1479,9 @@ export function PaperProvider({
               const pos = state.positions.find((p) => p.id === ev.positionId);
               const exitPx = Number(ev.exitPrice);
               if (pos && Number.isFinite(exitPx) && exitPx > 0) {
-                state = applyClose(state, pos, exitPx, ev.reason).next;
+                state = applyClose(state, pos, exitPx, ev.reason, undefined, undefined, {
+                  closedAt: ev.triggeredAt,
+                }).next;
               }
             }
             return state;

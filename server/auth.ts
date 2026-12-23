@@ -151,6 +151,23 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   });
 }
 
+const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{12,64}$/;
+
+export function deriveUserIdFromDeviceId(deviceId: unknown): string | null {
+  if (typeof deviceId !== 'string') return null;
+  const trimmed = deviceId.trim();
+  if (!DEVICE_ID_RE.test(trimmed)) return null;
+  const digest = crypto.createHash('sha256').update(`td-device:${trimmed}`).digest('hex').slice(0, 20);
+  return `d_${digest}`;
+}
+
+export function handleAuthStatus(_req: Request, res: Response): void {
+  res.json({
+    ok: true,
+    requiresAccessToken: Boolean(getConfiguredAccessToken()),
+  });
+}
+
 export function handleIssueSession(req: Request, res: Response): void {
   const requiredAccess = getConfiguredAccessToken();
   const bodyPasscode = typeof req.body?.accessToken === 'string' ? req.body.accessToken.trim() : '';
@@ -158,20 +175,32 @@ export function handleIssueSession(req: Request, res: Response): void {
 
   if (bodyAdminToken && isValidAdminToken(bodyAdminToken)) {
     const { token, expiresAt } = signSessionToken('admin');
-    res.json({ ok: true, token, userId: 'admin', isAdmin: true, expiresAt });
+    res.json({ ok: true, token, userId: 'admin', isAdmin: true, expiresAt, requiresAccessToken: Boolean(requiredAccess) });
     return;
   }
 
   if (requiredAccess) {
     if (!bodyPasscode || !timingSafeStringEqual(bodyPasscode, requiredAccess)) {
-      res.status(401).json({ ok: false, error: 'Invalid access token.' });
+      res.status(401).json({
+        ok: false,
+        error: bodyPasscode ? 'Invalid access passcode.' : 'Access passcode required.',
+        requiresAccessToken: true,
+      });
       return;
     }
   }
 
-  const userId = `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
+  const derivedUserId = deriveUserIdFromDeviceId(req.body?.deviceId);
+  const userId = derivedUserId || `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 20)}`;
   const { token, expiresAt } = signSessionToken(userId);
-  res.json({ ok: true, token, userId, isAdmin: false, expiresAt });
+  res.json({
+    ok: true,
+    token,
+    userId,
+    isAdmin: false,
+    expiresAt,
+    requiresAccessToken: Boolean(requiredAccess),
+  });
 }
 
 interface RateLimitOptions {

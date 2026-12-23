@@ -10,6 +10,7 @@ import dnsCb from 'node:dns';
 import dns from 'node:dns/promises';
 import {
   createRateLimiter,
+  handleAuthStatus,
   handleIssueSession,
   requireAdminToken,
   requireAuth,
@@ -535,6 +536,7 @@ const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 20, name: 'AI adv
 const paperRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, name: 'paper trading' });
 const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 15, name: 'admin config' });
 
+app.get('/api/auth/status', authRateLimit, handleAuthStatus);
 app.post('/api/auth/session', authRateLimit, handleIssueSession);
 
 // Connection-time IP-pinned HTTP(S) GET with redirect rejection (no DNS rebinding / no 3xx follow).

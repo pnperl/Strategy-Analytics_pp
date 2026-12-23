@@ -555,7 +555,57 @@ export function isUsDstForMcx(now = new Date()): boolean {
   }
 }
 
-export function getMarketSession(marketGroup: 'INDEX' | 'MCX', now = new Date()): MarketSessionStatus {
+export interface ExchangeHoliday {
+  date: string;
+  name: string;
+  exchange?: string;
+  source?: string;
+}
+
+export interface McxHoliday {
+  date: string;
+  name: string;
+  morningClosed: boolean; // 09:00–17:00 IST
+  eveningClosed: boolean; // 17:00–close IST
+  source?: string;
+}
+
+let runtimeExchangeHolidays: ExchangeHoliday[] = [];
+let runtimeMcxHolidays: McxHoliday[] = [];
+
+export function setRuntimeHolidays(holidays: {
+  exchangeHolidays?: ExchangeHoliday[];
+  mcxHolidays?: McxHoliday[];
+}): void {
+  if (Array.isArray(holidays.exchangeHolidays)) {
+    runtimeExchangeHolidays = holidays.exchangeHolidays.filter(
+      (h) => h && typeof h.date === 'string' && typeof h.name === 'string'
+    );
+  }
+  if (Array.isArray(holidays.mcxHolidays)) {
+    runtimeMcxHolidays = holidays.mcxHolidays.filter(
+      (h) => h && typeof h.date === 'string' && typeof h.name === 'string'
+    );
+  }
+}
+
+export function getRuntimeHolidays(): {
+  exchangeHolidays: ExchangeHoliday[];
+  mcxHolidays: McxHoliday[];
+} {
+  return {
+    exchangeHolidays: runtimeExchangeHolidays,
+    mcxHolidays: runtimeMcxHolidays,
+  };
+}
+
+export const MCX_EVENING_OPEN_MIN = 17 * 60; // 17:00 IST
+
+export function getMarketSession(
+  marketGroup: 'INDEX' | 'MCX',
+  now = new Date(),
+  exchange?: 'NSE' | 'BSE' | 'MCX'
+): MarketSessionStatus {
   const ist = getIstParts(now);
   const isWeekend = ist.day === 0 || ist.day === 6;
   const mcxCloseMin = isUsDstForMcx(now) ? 23 * 60 + 30 : 23 * 60 + 55;
@@ -582,6 +632,85 @@ export function getMarketSession(marketGroup: 'INDEX' | 'MCX', now = new Date())
       detail: `Weekend — resumes Monday ${marketGroup === 'INDEX' ? '09:15' : '09:00'} IST`,
       openWindowText,
     };
+  }
+
+  if (marketGroup === 'INDEX') {
+    const reqEx = exchange ? exchange.toUpperCase() : null;
+    const eqHol = runtimeExchangeHolidays.find((h) => {
+      if (h.date !== ist.dateStr) return false;
+      if (!h.exchange) return true;
+      const exStr = h.exchange.toUpperCase();
+      if (reqEx) return exStr.includes(reqEx);
+      return exStr.includes('NSE') || exStr.includes('BSE');
+    });
+    if (eqHol) {
+      return {
+        marketGroup,
+        isOpen: false,
+        label: 'Closed (Holiday)',
+        phase: 'CLOSED',
+        isOpeningChop: false,
+        isLateEntryCutoff: false,
+        isEodSquareOff: false,
+        shouldPauseScans: true,
+        istTimeStr: ist.timeStr,
+        minutesToClose: 0,
+        detail: `${eqHol.name} — ${eqHol.exchange || 'NSE/BSE'} holiday`,
+        openWindowText,
+      };
+    }
+  } else {
+    const mcxHol = runtimeMcxHolidays.find((h) => h.date === ist.dateStr);
+    if (mcxHol) {
+      if (mcxHol.morningClosed && mcxHol.eveningClosed) {
+        return {
+          marketGroup,
+          isOpen: false,
+          label: 'Closed (Holiday)',
+          phase: 'CLOSED',
+          isOpeningChop: false,
+          isLateEntryCutoff: false,
+          isEodSquareOff: false,
+          shouldPauseScans: true,
+          istTimeStr: ist.timeStr,
+          minutesToClose: 0,
+          detail: `${mcxHol.name} — MCX closed full day`,
+          openWindowText,
+        };
+      }
+      if (mcxHol.morningClosed && ist.totalMinutes < MCX_EVENING_OPEN_MIN) {
+        return {
+          marketGroup,
+          isOpen: false,
+          label: 'Closed (Holiday - Morning)',
+          phase: 'CLOSED',
+          isOpeningChop: false,
+          isLateEntryCutoff: false,
+          isEodSquareOff: false,
+          shouldPauseScans: true,
+          istTimeStr: ist.timeStr,
+          minutesToClose: 0,
+          detail: `${mcxHol.name} — morning session closed until 17:00 IST`,
+          openWindowText,
+        };
+      }
+      if (mcxHol.eveningClosed && ist.totalMinutes >= MCX_EVENING_OPEN_MIN) {
+        return {
+          marketGroup,
+          isOpen: false,
+          label: 'Closed (Holiday - Evening)',
+          phase: 'CLOSED',
+          isOpeningChop: false,
+          isLateEntryCutoff: false,
+          isEodSquareOff: false,
+          shouldPauseScans: true,
+          istTimeStr: ist.timeStr,
+          minutesToClose: 0,
+          detail: `${mcxHol.name} — evening session closed from 17:00 IST`,
+          openWindowText,
+        };
+      }
+    }
   }
 
   if (ist.totalMinutes < openMin) {

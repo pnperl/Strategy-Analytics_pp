@@ -20,6 +20,24 @@
     { "date": "2026-12-25", "name": "Christmas", "exchange": "NSE/BSE", "source": "unverified" },
     { "date": "2027-01-26", "name": "Republic Day", "exchange": "NSE/BSE", "source": "unverified" }
   ],
+  "mcxHolidays": [
+    { "date": "2026-01-26", "name": "Republic Day", "morningClosed": true, "eveningClosed": true, "source": "unverified" },
+    { "date": "2026-03-03", "name": "Holi", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-03-26", "name": "Shri Ram Navami", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-03-31", "name": "Shri Mahavir Jayanti", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-04-03", "name": "Good Friday", "morningClosed": true, "eveningClosed": true, "source": "unverified" },
+    { "date": "2026-04-14", "name": "Dr. Baba Saheb Ambedkar Jayanti", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-05-01", "name": "Maharashtra Day", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-05-28", "name": "Bakri Id", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-06-26", "name": "Muharram", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-09-14", "name": "Ganesh Chaturthi", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-10-02", "name": "Mahatma Gandhi Jayanti", "morningClosed": true, "eveningClosed": true, "source": "unverified" },
+    { "date": "2026-10-20", "name": "Dussehra", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-11-10", "name": "Diwali-Balipratipada", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-11-24", "name": "Prakash Gurpurb Sri Guru Nanak Dev", "morningClosed": true, "eveningClosed": false, "source": "unverified" },
+    { "date": "2026-12-25", "name": "Christmas", "morningClosed": true, "eveningClosed": true, "source": "unverified" },
+    { "date": "2027-01-26", "name": "Republic Day", "morningClosed": true, "eveningClosed": true, "source": "unverified" }
+  ],
   "events": [
     { "date": "2026-01-27", "endDate": "2026-01-28", "title": "US FOMC Policy Meeting", "region": "US", "impact": "HIGH", "kind": "Central Bank", "source": "unverified", "url": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm", "lastVerified": "2026-12-22" },
     { "date": "2026-02-04", "endDate": "2026-02-06", "title": "RBI Monetary Policy Committee (MPC)", "region": "INDIA", "impact": "HIGH", "kind": "Central Bank", "source": "unverified", "url": "https://rbi.org.in/", "lastVerified": "2026-12-22" },

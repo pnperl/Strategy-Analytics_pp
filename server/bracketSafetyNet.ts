@@ -1,5 +1,6 @@
 import { getMarketSession } from '../src/lib/fnoCore';
 import { getStorageAdapter, getStorageStatus } from './storage';
+import { syncRuntimeHolidaysFromCalendar } from './marketRules';
 
 // Server-side bracket safety net scoped per authenticated user: checks open paper
 // positions against FRESH server LTP quotes (never relying on cached option ticks)
@@ -363,6 +364,7 @@ export async function evaluateBracketTriggersOnce(params: {
   isEodOverride?: boolean;
 }): Promise<{ triggered: SafetyTriggerEvent[]; staleCount: number }> {
   const now = params.nowMs ?? Date.now();
+  syncRuntimeHolidaysFromCalendar();
   totalChecks++;
   lastCheckAt = new Date(now).toISOString();
   const emitted: SafetyTriggerEvent[] = [];
@@ -389,6 +391,16 @@ export async function evaluateBracketTriggersOnce(params: {
 
     for (const pos of bucket.trackedPositions) {
       if (alreadyTriggered.has(pos.id)) continue;
+
+      const symUpper = String(pos.symbol || '').toUpperCase();
+      const marketGroup: 'INDEX' | 'MCX' = symUpper.startsWith('MCX_') ? 'MCX' : 'INDEX';
+      const exchange: 'NSE' | 'BSE' | 'MCX' =
+        marketGroup === 'MCX' ? 'MCX' : symUpper === 'SENSEX' ? 'BSE' : 'NSE';
+      const session = getMarketSession(marketGroup, new Date(now), exchange);
+      // Do not close or mark stale while that market is closed (weekend, holiday, off-hours).
+      if (!session.isOpen) {
+        continue;
+      }
 
       let q: FreshQuoteLookup | null = null;
       if (pos.isOption && params.fetchFreshOptionQuote) {
@@ -417,13 +429,10 @@ export async function evaluateBracketTriggersOnce(params: {
 
       const ltp = q.ltp;
       const pnlPct = getUnrealizedPnlPct(pos, ltp);
-      const marketGroup: 'INDEX' | 'MCX' = String(pos.symbol || '').toUpperCase().startsWith('MCX_')
-        ? 'MCX'
-        : 'INDEX';
       const isEod =
         params.isEodOverride !== undefined
           ? params.isEodOverride
-          : Boolean(pos.isOption && getMarketSession(marketGroup, new Date(now)).isEodSquareOff);
+          : Boolean(pos.isOption && session.isEodSquareOff);
 
       let reason: string | null = null;
       if (pos.side === 'BUY') {
