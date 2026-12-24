@@ -146,6 +146,8 @@ export interface SchedulerLeaseAcquireResult {
   acquired: boolean;
   holder: string | null;
   expiresAt: number | null;
+  unavailable?: boolean;
+  error?: string | null;
 }
 
 export interface SchedulerGuardOptions {
@@ -157,28 +159,55 @@ export interface SchedulerGuardOptions {
   ttlMs?: number;
 }
 
+export interface SchedulerGuardResult<T> {
+  ran: boolean;
+  skippedReason?: 'tab_lock_held' | 'device_lease_held';
+  leaseUnavailable?: boolean;
+  leaseError?: string | null;
+  result?: T;
+}
+
 /**
  * Ensures only one scheduler runs per account:
  * - Across browser tabs via navigator.locks ({ ifAvailable: true })
  * - Across devices via an expiring Firestore lease (acquireLease / releaseLease)
+ *
+ * If the remote lease is genuinely held by another device (unexpired), this skips cleanly.
+ * If the remote lease backend is unavailable (e.g., permission-denied or network outage),
+ * this falls back to the local browser-tab lock and flags leaseUnavailable so cycles and
+ * protective exits never freeze silently.
  */
 export async function runWithSingleSchedulerLock<T>(
   opts: SchedulerGuardOptions,
   fn: () => Promise<T>
-): Promise<{ ran: boolean; skippedReason?: 'tab_lock_held' | 'device_lease_held'; result?: T }> {
+): Promise<SchedulerGuardResult<T>> {
   const lockName = `tradedesk-algo-scheduler-${opts.scope.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80)}`;
   const ttlMs = opts.ttlMs ?? SCHEDULER_LEASE_TTL_MS;
 
-  const executeWithDeviceLease = async (): Promise<{
-    ran: boolean;
-    skippedReason?: 'device_lease_held';
-    result?: T;
-  }> => {
+  const executeWithDeviceLease = async (): Promise<SchedulerGuardResult<T>> => {
     if (opts.acquireLease) {
-      const lease = await opts.acquireLease(opts.ownerToken, ttlMs);
+      let lease: SchedulerLeaseAcquireResult;
+      try {
+        lease = await opts.acquireLease(opts.ownerToken, ttlMs);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || 'lease error');
+        const result = await fn();
+        return { ran: true, leaseUnavailable: true, leaseError: msg, result };
+      }
+
       if (!lease.acquired) {
+        if (lease.unavailable) {
+          const result = await fn();
+          return {
+            ran: true,
+            leaseUnavailable: true,
+            leaseError: lease.error || 'Cross-device lease unavailable',
+            result,
+          };
+        }
         return { ran: false, skippedReason: 'device_lease_held' };
       }
+
       try {
         const result = await fn();
         return { ran: true, result };

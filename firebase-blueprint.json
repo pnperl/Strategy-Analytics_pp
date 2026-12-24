@@ -180,6 +180,15 @@
           "type": "string",
           "maxLength": 500
         },
+        "rawEntryPrice": {
+          "type": "number"
+        },
+        "entrySlippagePct": {
+          "type": "number"
+        },
+        "entrySlippageAmt": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -313,6 +322,24 @@
         "guardrailNote": {
           "type": "string",
           "maxLength": 400
+        },
+        "rawEntryPrice": {
+          "type": "number"
+        },
+        "entrySlippagePct": {
+          "type": "number"
+        },
+        "entrySlippageAmt": {
+          "type": "number"
+        },
+        "rawExitPrice": {
+          "type": "number"
+        },
+        "exitSlippagePct": {
+          "type": "number"
+        },
+        "exitSlippageAmt": {
+          "type": "number"
         },
         "createdAt": {
           "type": "string",

@@ -218,6 +218,11 @@ export async function ensureCloudUserDoc(uid: string, displayName?: string | nul
       };
       if (displayName) payload.displayName = clampStr(displayName, 80);
       await setDoc(ref, payload);
+    } else {
+      const existingData = snap.data() as { ownerId?: unknown } | undefined;
+      if (existingData?.ownerId !== uid) {
+        console.warn(`[TradeDesk Sync] Parent user doc ${userPath} missing matching ownerId.`);
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, userPath);
@@ -256,6 +261,28 @@ export async function syncAccountSummaryToCloud(
   }
 }
 
+const SLIPPAGE_POSITION_KEYS = ['rawEntryPrice', 'entrySlippagePct', 'entrySlippageAmt'] as const;
+const SLIPPAGE_TRADE_KEYS = [
+  'rawEntryPrice',
+  'entrySlippagePct',
+  'entrySlippageAmt',
+  'rawExitPrice',
+  'exitSlippagePct',
+  'exitSlippageAmt',
+] as const;
+
+function stripKeys(payload: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const copy = { ...payload };
+  for (const k of keys) delete copy[k];
+  return copy;
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return code === 'permission-denied' || msg.toLowerCase().includes('insufficient permissions');
+}
+
 export async function upsertCloudPosition(
   uid: string,
   pos: UnifiedPaperPosition,
@@ -266,7 +293,17 @@ export async function upsertCloudPosition(
   const ref = doc(db, 'users', uid, 'positions', safeId);
   try {
     if (isCreate) {
-      await setDoc(ref, sanitizePositionForCloud(uid, pos, true));
+      const payload = sanitizePositionForCloud(uid, pos, true);
+      try {
+        await setDoc(ref, payload);
+      } catch (innerErr) {
+        if (isPermissionDeniedError(innerErr)) {
+          await setDoc(ref, stripKeys(payload, SLIPPAGE_POSITION_KEYS));
+          console.info(`[TradeDesk Sync] Synced ${posPath} without slippage fields (older deployed Firestore rules).`);
+          return;
+        }
+        throw innerErr;
+      }
     } else {
       await updateDoc(ref, {
         sl: finiteOrNull(pos.sl),
@@ -294,9 +331,52 @@ export async function deleteCloudPosition(uid: string, positionId: string): Prom
 export async function createCloudTrade(uid: string, trade: UnifiedPaperTrade): Promise<void> {
   const safeId = sanitizeFirestoreId(trade.id);
   const tradePath = `users/${uid}/trades/${safeId}`;
+  const ref = doc(db, 'users', uid, 'trades', safeId);
+  const payload = sanitizeTradeForCloud(uid, trade);
   try {
-    await setDoc(doc(db, 'users', uid, 'trades', safeId), sanitizeTradeForCloud(uid, trade));
+    await setDoc(ref, payload);
   } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      // 1. Closed trades are immutable (allow update: if false). If another tab/session
+      // already created this exact trade ID, treat the duplicate write as a no-op.
+      try {
+        const existingSnap = await getDoc(ref);
+        if (existingSnap.exists()) return;
+      } catch {
+        // Continue to legacy schema retry & diagnostics
+      }
+
+      // 2. If the active database still runs pre-slippage rules (strict hasOnly whitelist),
+      // retry once without the 6 slippage fields so the trade ledger still syncs cleanly.
+      const legacyPayload = stripKeys(payload, SLIPPAGE_TRADE_KEYS);
+      try {
+        await setDoc(ref, legacyPayload);
+        console.info(`[TradeDesk Sync] Synced ${tradePath} without slippage fields (older deployed Firestore rules).`);
+        return;
+      } catch {
+        // Fall through to report original error with non-PII diagnostics
+      }
+
+      // Log non-PII structural metadata so any genuine schema rejection is diagnosable
+      let parentExists: boolean | string = 'unknown';
+      try {
+        const pSnap = await getDoc(doc(db, 'users', uid));
+        parentExists = pSnap.exists() ? Boolean((pSnap.data() as { ownerId?: unknown })?.ownerId === uid) : false;
+      } catch {
+        parentExists = 'check_failed';
+      }
+      const fieldMeta = Object.fromEntries(
+        Object.entries(payload).map(([k, v]) => [
+          k,
+          v === null ? 'null' : typeof v === 'string' ? `str(${v.length})` : typeof v === 'number' ? (Number.isFinite(v) ? 'num' : 'nonfinite') : typeof v,
+        ])
+      );
+      console.warn('[TradeDesk Sync] Trade create rejected:', {
+        tradePath,
+        parentHasOwner: parentExists,
+        fieldMeta,
+      });
+    }
     handleFirestoreError(err, OperationType.CREATE, tradePath);
   }
 }
@@ -448,6 +528,8 @@ export async function clearAllCloudTrades(uid: string): Promise<void> {
  * Acquires or renews an expiring cross-device scheduler lease in Firestore.
  * Uses a transaction so two devices racing at the same second cannot both win.
  */
+let lastLoggedLeaseErrorKey = '';
+
 export async function acquireOrRenewSchedulerLease(
   uid: string,
   ownerToken: string,
@@ -457,7 +539,7 @@ export async function acquireOrRenewSchedulerLease(
   const nowMs = Date.now();
   const nextExpiry = nowMs + Math.max(15_000, ttlMs);
   try {
-    return await runTransaction(db, async (tx) => {
+    const res = await runTransaction(db, async (tx) => {
       const snap = await tx.get(leaseRef);
       if (snap.exists()) {
         const d = snap.data() as { holder?: unknown; expiresAtMs?: unknown };
@@ -475,10 +557,20 @@ export async function acquireOrRenewSchedulerLease(
       });
       return { acquired: true, holder: ownerToken, expiresAt: nextExpiry };
     });
-  } catch {
-    // Fail open safely only when lease doc cannot be read? No: fail closed on active cross-device error would halt algo;
-    // return acquired: false so two devices don't double-trade during a transient network failure.
-    return { acquired: false, holder: null, expiresAt: null };
+    if (res.acquired) {
+      lastLoggedLeaseErrorKey = '';
+    }
+    return res;
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+    const msg = err instanceof Error ? err.message : String(err || 'Unknown lease error');
+    const summary = code ? `${code}: ${msg}` : msg;
+    if (summary !== lastLoggedLeaseErrorKey) {
+      lastLoggedLeaseErrorKey = summary;
+      console.warn('[TradeDesk Scheduler] Cross-device lease transaction failed; using browser-tab lock only:', summary);
+    }
+    return { acquired: false, holder: null, expiresAt: null, unavailable: true, error: summary };
   }
 }
 

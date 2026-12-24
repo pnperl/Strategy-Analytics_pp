@@ -689,6 +689,7 @@ export function PaperProvider({
   const cloudAccountExistsRef = useRef(false);
   const cloudPositionsSyncedRef = useRef(false);
   const cloudTradesSyncedRef = useRef(false);
+  const [cloudSnapshotsReady, setCloudSnapshotsReady] = useState(false);
   const lastCloudHashRef = useRef<{
     accountHash: string;
     positions: Map<string, string>;
@@ -711,6 +712,7 @@ export function PaperProvider({
         cloudAccountExistsRef.current = false;
         cloudPositionsSyncedRef.current = false;
         cloudTradesSyncedRef.current = false;
+        setCloudSnapshotsReady(false);
         lastCloudHashRef.current = { accountHash: '', positions: new Map(), tradeIds: new Set() };
         setCloudSync({
           status: 'disconnected',
@@ -815,6 +817,9 @@ export function PaperProvider({
               return merged;
             });
             cloudReadyRef.current = true;
+            if (cloudPositionsSyncedRef.current && cloudTradesSyncedRef.current) {
+              setCloudSnapshotsReady(true);
+            }
             setCloudSync((prev) => ({
               ...prev,
               status: 'synced',
@@ -830,6 +835,9 @@ export function PaperProvider({
             }
             const isInitial = !cloudPositionsSyncedRef.current;
             cloudPositionsSyncedRef.current = true;
+            if (cloudReadyRef.current && cloudTradesSyncedRef.current) {
+              setCloudSnapshotsReady(true);
+            }
             lastCloudHashRef.current.positions = remoteMap;
             setAccount((prev) => {
               // Merge local + remote by ID on initial sync so un-uploaded local positions are never dropped
@@ -851,6 +859,9 @@ export function PaperProvider({
           onTrades: (remoteTrades) => {
             if (cancelled) return;
             cloudTradesSyncedRef.current = true;
+            if (cloudReadyRef.current && cloudPositionsSyncedRef.current) {
+              setCloudSnapshotsReady(true);
+            }
             lastCloudHashRef.current.tradeIds = new Set(
               remoteTrades.map((t) => sanitizeFirestoreId(t.id))
             );
@@ -891,16 +902,17 @@ export function PaperProvider({
       cloudReadyRef.current = false;
       cloudPositionsSyncedRef.current = false;
       cloudTradesSyncedRef.current = false;
+      setCloudSnapshotsReady(false);
       if (unsubFirestore) unsubFirestore();
     };
   }, [authReady, cloudUser]);
 
   // Debounced diff-based push from local mutations -> Firestore (no-op when matching snapshot)
   useEffect(() => {
-    if (!authReady || !cloudUser || !cloudReadyRef.current) return;
+    if (!authReady || !cloudUser || !cloudReadyRef.current || !cloudSnapshotsReady) return;
     const uid = cloudUser.uid;
     const timer = setTimeout(() => {
-      if (!cloudReadyRef.current) return;
+      if (!cloudReadyRef.current || !cloudPositionsSyncedRef.current || !cloudTradesSyncedRef.current) return;
       const run = async () => {
         try {
           let didWrite = false;
@@ -975,7 +987,7 @@ export function PaperProvider({
       void run();
     }, 1000);
     return () => clearTimeout(timer);
-  }, [authReady, cloudUser, account]);
+  }, [authReady, cloudUser, cloudSnapshotsReady, account]);
 
   const soundRef = useRef(soundSettings);
   soundRef.current = soundSettings;

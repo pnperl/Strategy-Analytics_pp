@@ -174,6 +174,54 @@ test('Phase 1.4: single scheduler lock blocks concurrent tab and unexpired devic
   assert.equal(takeover.ran, true);
   assert.equal(takeover.result, 'taken-over');
   assert.equal(runs, 2);
+
+  // Unavailable lease (e.g., Firestore permission-denied) falls back to local tab lock instead of freezing algo
+  const unavailableFallback = await runWithSingleSchedulerLock(
+    {
+      scope: 'acct1',
+      ownerToken: 'desktopDevice',
+      locks: mockLocks,
+      acquireLease: async () => ({
+        acquired: false,
+        holder: null,
+        expiresAt: null,
+        unavailable: true,
+        error: 'permission-denied: Missing or insufficient permissions.',
+      }),
+      releaseLease,
+    },
+    async () => {
+      runs++;
+      return 'tab-lock-fallback';
+    }
+  );
+  assert.equal(unavailableFallback.ran, true);
+  assert.equal(unavailableFallback.leaseUnavailable, true);
+  assert.match(String(unavailableFallback.leaseError || ''), /permission-denied/);
+  assert.equal(unavailableFallback.result, 'tab-lock-fallback');
+  assert.equal(runs, 3);
+
+  // Thrown acquireLease also falls back cleanly to local tab lock
+  const thrownFallback = await runWithSingleSchedulerLock(
+    {
+      scope: 'acct1',
+      ownerToken: 'desktopDevice',
+      locks: mockLocks,
+      acquireLease: async () => {
+        throw new Error('network offline');
+      },
+      releaseLease,
+    },
+    async () => {
+      runs++;
+      return 'thrown-fallback';
+    }
+  );
+  assert.equal(thrownFallback.ran, true);
+  assert.equal(thrownFallback.leaseUnavailable, true);
+  assert.match(String(thrownFallback.leaseError || ''), /network offline/);
+  assert.equal(thrownFallback.result, 'thrown-fallback');
+  assert.equal(runs, 4);
 });
 
 test('Phase 1.5: slippage defaults to 0.5% per side on entry & exit and syntheticBidAsk legs are labeled estimated', async () => {

@@ -28,6 +28,7 @@ import {
 } from '../lib/paperSyncHelpers';
 
 export const ALGO_SYMBOL_SPACING_MS = 1300; // 1.2–1.5s sequential spacing
+export const ALGO_LOCK_SKIP_BACKOFF_MS = 30_000; // Avoid hammering Firestore every 1s when skipped
 
 export function shouldSkipHttpRetry(status: number): boolean {
   return status === 429 || status === 503;
@@ -141,6 +142,8 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
   bridgeRef.current = bridge;
 
   const inFlightRef = useRef(false);
+  const skipBackoffUntilRef = useRef(0);
+  const leaseWarnedRef = useRef(false);
   const ownerTokenRef = useRef<string>('');
   if (!ownerTokenRef.current) {
     ownerTokenRef.current = `sched_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -481,12 +484,27 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
     );
 
     if (!guardRes.ran) {
+      skipBackoffUntilRef.current = Date.now() + ALGO_LOCK_SKIP_BACKOFF_MS;
       const reasonText =
         guardRes.skippedReason === 'device_lease_held'
-          ? 'Scheduler skipped: another device holds the active lease.'
-          : 'Scheduler skipped: another browser tab is running a cycle.';
+          ? 'Scheduler skipped: another device holds the active lease (retrying in 30s).'
+          : 'Scheduler skipped: another browser tab is running a cycle (retrying in 30s).';
       if (mountedRef.current) setLastStatusText(reasonText);
       if (opts?.isAuto) b.addLog('skip', reasonText);
+    } else {
+      skipBackoffUntilRef.current = 0;
+      if (guardRes.leaseUnavailable) {
+        if (!leaseWarnedRef.current) {
+          leaseWarnedRef.current = true;
+          const shortErr = (guardRes.leaseError || 'unavailable').slice(0, 140);
+          b.addLog(
+            'warn',
+            `Cross-device lease unavailable — running with browser-tab lock only (${shortErr}).`
+          );
+        }
+      } else {
+        leaseWarnedRef.current = false;
+      }
     }
   }, []);
 
@@ -513,7 +531,7 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
       }
       const remSec = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
       setCountdownSec(remSec);
-      if (remSec <= 0 && !inFlightRef.current) {
+      if (remSec <= 0 && !inFlightRef.current && Date.now() >= skipBackoffUntilRef.current) {
         void runCycleRef.current({ isAuto: true });
       }
     }, 1000);

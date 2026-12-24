@@ -19,10 +19,13 @@ import {
   type MarketRulesConfig,
 } from './marketRules';
 import type { ExchangeHolidayEntry, McxHolidayEntry, RuleExchange } from '../src/lib/rulesResolver';
+import { runDailyRulesSync } from '../scripts/update-market-rules.mjs';
 
 const DEFAULT_SYNC_STATUS_PATH = path.resolve(process.cwd(), 'config/rules-sync-status.json');
 const EMERGENCY_OVERRIDES_KEY = 'emergency_overrides';
 const CSV_SYNC_LOG_KEY = 'csv_sync_overrides';
+const AUTO_SYNC_STATUS_KEY = 'auto_sync_status';
+const DEFAULT_AUTO_SYNC_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const MAX_CSV_BYTES = 512 * 1024;
 const MAX_CSV_ROWS = 2000;
 const SAFE_ID_RE = /^[a-zA-Z0-9_.-]{1,80}$/;
@@ -50,7 +53,10 @@ interface CsvSyncOverrideRecord {
 
 let cachedEmergencyOverrides: EmergencyClosureOverride[] = [];
 let cachedCsvSyncRecord: CsvSyncOverrideRecord | null = null;
+let cachedAutoSyncStatus: RulesSyncStatusFile | null = null;
 let testSyncStatusOverride: RulesSyncStatusFile | null = null;
+let inFlightAutoSync: Promise<{ ok: boolean; status: RulesSyncStatusFile; summary: string }> | null = null;
+let autoSyncTimer: ReturnType<typeof setInterval> | null = null;
 
 export function validateHttpSourceUrl(raw: unknown): { ok: true; url: string } | { ok: false; error: string } {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -116,6 +122,13 @@ export async function initRulesSyncStorage(): Promise<void> {
         cachedCsvSyncRecord = rec;
       }
     }
+    const rawAuto = await adapter.get<unknown>(AUTO_SYNC_STATUS_KEY);
+    if (rawAuto && typeof rawAuto === 'object') {
+      const rec = rawAuto as RulesSyncStatusFile;
+      if (rec.sources && typeof rec.sources === 'object') {
+        cachedAutoSyncStatus = rec;
+      }
+    }
   } catch {
     // non-fatal during isolated unit tests
   }
@@ -169,10 +182,42 @@ export function loadRulesSyncStatus(filePath = DEFAULT_SYNC_STATUS_PATH): RulesS
     };
   }
 
-  // Merge manual CSV upload confirmations without hiding automated block notices
-  if (!cachedCsvSyncRecord) return base;
+  // Merge latest automated background sync status (by freshest lastUpdated date per exchange)
+  let merged: RulesSyncStatusFile = base;
+  if (cachedAutoSyncStatus?.sources) {
+    const sources = { ...merged.sources };
+    for (const ex of ['NSE', 'BSE', 'MCX'] as const) {
+      const autoSrc = cachedAutoSyncStatus.sources[ex];
+      const curSrc = sources[ex];
+      if (!autoSrc) continue;
+      if (
+        !curSrc ||
+        (autoSrc.lastUpdated && (!curSrc.lastUpdated || autoSrc.lastUpdated >= curSrc.lastUpdated)) ||
+        (autoSrc.lastAttemptAt && (!curSrc.lastAttemptAt || autoSrc.lastAttemptAt > curSrc.lastAttemptAt))
+      ) {
+        sources[ex] = autoSrc;
+      }
+    }
+    const dates = (['NSE', 'BSE', 'MCX'] as const)
+      .map((k) => sources[k]?.lastUpdated)
+      .filter((d): d is string => Boolean(d && isValidIsoDateStr(d)))
+      .sort();
+    merged = {
+      ...merged,
+      lastRunAt:
+        cachedAutoSyncStatus.lastRunAt && (!merged.lastRunAt || cachedAutoSyncStatus.lastRunAt > merged.lastRunAt)
+          ? cachedAutoSyncStatus.lastRunAt
+          : merged.lastRunAt,
+      lastUpdated: dates.length === 3 ? dates[0] : merged.lastUpdated,
+      sources,
+      notes: cachedAutoSyncStatus.notes || merged.notes,
+    };
+  }
 
-  const sources = { ...base.sources };
+  // Merge manual CSV upload confirmations without hiding automated block notices
+  if (!cachedCsvSyncRecord) return merged;
+
+  const sources = { ...merged.sources };
   for (const ex of cachedCsvSyncRecord.exchangesCovered) {
     const cur = sources[ex];
     if (!cur) continue;
@@ -191,10 +236,147 @@ export function loadRulesSyncStatus(filePath = DEFAULT_SYNC_STATUS_PATH): RulesS
     .filter((d): d is string => Boolean(d && isValidIsoDateStr(d)))
     .sort();
   return {
-    ...base,
-    lastUpdated: dates.length === 3 ? dates[0] : base.lastUpdated,
+    ...merged,
+    lastUpdated: dates.length === 3 ? dates[0] : merged.lastUpdated,
     sources,
   };
+}
+
+/**
+ * Runs the compliant automated market-rules sync in the background and persists
+ * fresh holidays, daily F&O ban list, and BSE/MCX contract expiries.
+ */
+export async function runAutomatedRulesSyncInBackground(reason = 'scheduled'): Promise<{
+  ok: boolean;
+  status: RulesSyncStatusFile;
+  summary: string;
+}> {
+  if (inFlightAutoSync) return inFlightAutoSync;
+  inFlightAutoSync = (async () => {
+    const previousStatus = loadRulesSyncStatus();
+    const effective = loadEffectiveMarketRules().rules;
+    const runSyncTyped = runDailyRulesSync as unknown as (opts: {
+      previousStatus?: RulesSyncStatusFile | null;
+      existingRules?: MarketRulesConfig;
+      nowIso?: string;
+      usePublicFallbacks?: boolean;
+    }) => Promise<{
+      nextStatus: RulesSyncStatusFile;
+      anyBlockedOrFailed: boolean;
+      parsedData: {
+        exchangeHolidays: ExchangeHolidayEntry[];
+        mcxHolidays: McxHolidayEntry[];
+        foBan: FoBanEntry | null;
+        contracts: ContractExpiryEntry[];
+      };
+    }>;
+    const result = await runSyncTyped({
+      previousStatus,
+      existingRules: effective,
+      nowIso: new Date().toISOString(),
+      usePublicFallbacks: true,
+    });
+
+    const nextExchangeHolidays = [...(effective.exchangeHolidays || [])];
+    const nextMcxHolidays = [...(effective.mcxHolidays || [])];
+    const nextContracts = [...(effective.contractCalendar || [])];
+    const nextBans = [...(effective.foBanList || [])];
+
+    let holAdded = 0;
+    let contractAdded = 0;
+    let banUpdated = 0;
+
+    for (const h of result.parsedData.exchangeHolidays || []) {
+      const ex = String(h.exchange || 'ALL').toUpperCase();
+      if (!nextExchangeHolidays.some((x) => x.date === h.date && String(x.exchange || 'ALL').toUpperCase() === ex)) {
+        nextExchangeHolidays.push(h);
+        holAdded++;
+      }
+    }
+    for (const mh of result.parsedData.mcxHolidays || []) {
+      if (!nextMcxHolidays.some((x) => x.date === mh.date)) {
+        nextMcxHolidays.push(mh);
+        holAdded++;
+      }
+    }
+    for (const c of result.parsedData.contracts || []) {
+      if (
+        !nextContracts.some(
+          (x) => x.instrument === c.instrument && x.expiry === c.expiry && x.contractType === c.contractType
+        )
+      ) {
+        nextContracts.push(c);
+        contractAdded++;
+      }
+    }
+    if (result.parsedData.foBan && isValidIsoDateStr(result.parsedData.foBan.date)) {
+      const ban = result.parsedData.foBan;
+      const idx = nextBans.findIndex((b) => b.date === ban.date);
+      if (idx >= 0) {
+        nextBans[idx] = ban;
+      } else {
+        nextBans.push(ban);
+      }
+      banUpdated = ban.symbols.length;
+    }
+
+    if (holAdded > 0 || contractAdded > 0 || result.parsedData.foBan) {
+      nextExchangeHolidays.sort((a, b) => a.date.localeCompare(b.date));
+      nextMcxHolidays.sort((a, b) => a.date.localeCompare(b.date));
+      nextContracts.sort((a, b) => a.expiry.localeCompare(b.expiry) || a.instrument.localeCompare(b.instrument));
+      nextBans.sort((a, b) => a.date.localeCompare(b.date));
+      const nextStore: MarketRulesConfig = {
+        ...effective,
+        exchangeHolidays: nextExchangeHolidays,
+        mcxHolidays: nextMcxHolidays,
+        contractCalendar: nextContracts,
+        foBanList: nextBans,
+      };
+      await saveMarketRulesOverride(nextStore);
+    }
+
+    cachedAutoSyncStatus = result.nextStatus;
+    try {
+      await getStorageAdapter().set(AUTO_SYNC_STATUS_KEY, cachedAutoSyncStatus);
+    } catch {
+      // non-fatal
+    }
+    // Keep config/rules-sync-status.json updated on normal server runs (skip during temp-dir test runs)
+    if (!process.env.APP_STORAGE_DIR) {
+      try {
+        fs.writeFileSync(DEFAULT_SYNC_STATUS_PATH, JSON.stringify(result.nextStatus, null, 2) + '\n', 'utf8');
+      } catch {
+        // read-only filesystem fallback is handled by cachedAutoSyncStatus in storage
+      }
+    }
+
+    const ok = !result.anyBlockedOrFailed;
+    const summary = ok
+      ? `Automated sync OK (${reason}) — +${holAdded} holiday(s), ${banUpdated} F&O ban symbol(s), +${contractAdded} contract(s).`
+      : `Automated sync partial (${reason}) — ${result.nextStatus.notes || 'some sources unavailable'}`;
+    if (ok) {
+      console.log(`[TradeDesk Rules Sync] ${summary}`);
+    } else {
+      console.warn(`[TradeDesk Rules Sync] ${summary}`);
+    }
+    return { ok, status: result.nextStatus, summary };
+  })().finally(() => {
+    inFlightAutoSync = null;
+  });
+  return inFlightAutoSync;
+}
+
+export function startAutomatedRulesSyncLoop(intervalMs = DEFAULT_AUTO_SYNC_INTERVAL_MS): void {
+  if (autoSyncTimer) return;
+  void runAutomatedRulesSyncInBackground('startup').catch((err) => {
+    console.warn('[TradeDesk Rules Sync] Startup sync failed:', err instanceof Error ? err.message : String(err));
+  });
+  autoSyncTimer = setInterval(() => {
+    void runAutomatedRulesSyncInBackground('interval').catch((err) => {
+      console.warn('[TradeDesk Rules Sync] Scheduled sync failed:', err instanceof Error ? err.message : String(err));
+    });
+  }, Math.max(15 * 60 * 1000, intervalMs));
+  autoSyncTimer.unref?.();
 }
 
 export function getEmergencyOverrides(): EmergencyClosureOverride[] {

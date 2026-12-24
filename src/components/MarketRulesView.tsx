@@ -25,7 +25,7 @@ type CsvDatasetType = 'holidays' | 'contracts' | 'corporateActions' | 'foBan';
 const CSV_TEMPLATES: Record<CsvDatasetType, { label: string; sample: string }> = {
   holidays: {
     label: 'Exchange Holidays',
-    sample: 'date,name,exchange,morningClosed,eveningClosed,sourceUrl\n2026-10-20,Sample Holiday,NSE,true,true,https://www.nseindia.com/resources/exchange-communication-holidays\n',
+    sample: 'date,name,exchange,morningClosed,eveningClosed,sourceUrl\n2026-12-25,Christmas,ALL,true,true,https://www.nseindia.com/resources/exchange-communication-holidays\n',
   },
   contracts: {
     label: 'Contract Calendar (Expiries & Lots)',

@@ -28,6 +28,7 @@ import {
   getRulesFreshnessStatus,
   ingestRulesCsv,
   initRulesSyncStorage,
+  startAutomatedRulesSyncLoop,
   removeEmergencyOverride,
 } from './server/rulesSync.ts';
 import {
@@ -2159,6 +2160,7 @@ async function start() {
     console.log(`[TradeDesk] Server running on http://localhost:${PORT} (${IS_PROD ? 'prod' : 'dev'})`);
     void probeKiteCli(false);
     void probeNseMcp(false);
+    startAutomatedRulesSyncLoop();
   });
 }
 

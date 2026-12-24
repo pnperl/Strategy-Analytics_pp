@@ -218,6 +218,7 @@ test('daily updater records HTTP 403 block honestly without bypassing headers', 
     fetchImpl: mockFetch,
     existingRules: { exchangeHolidays: [] },
     nowIso: '2026-12-23T02:00:00Z',
+    usePublicFallbacks: false,
   });
 
   assert.equal(result.nextStatus.sources.NSE.status, 'blocked');
@@ -232,6 +233,84 @@ test('daily updater records HTTP 403 block honestly without bypassing headers', 
   const freshness = evaluateRulesFreshness(result.nextStatus, { nowDateIso: '2026-12-23' });
   assert.equal(freshness.entriesBlocked, true);
   assert.match(freshness.reason, /blocked automated access/i);
+});
+
+test('automated public fallbacks refresh NSE, BSE, and MCX cleanly when direct endpoints return 403', async () => {
+  const mockFetch = async (url) => {
+    const u = String(url);
+    if (u.includes('www.nseindia.com') || u.includes('api.bseindia.com') || u.includes('www.mcxindia.com')) {
+      return {
+        ok: false,
+        status: 403,
+        headers: { get: () => 'text/html' },
+        text: async () => '<html>Access Denied</html>',
+      };
+    }
+    if (u.includes('api.upstox.com/v2/market/holidays')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () =>
+          JSON.stringify({
+            status: 'success',
+            data: [
+              {
+                date: '2027-01-26',
+                description: 'Republic Day',
+                holiday_type: 'TRADING_HOLIDAY',
+                closed_exchanges: ['NSE', 'NFO', 'BSE', 'BFO', 'MCX'],
+                open_exchanges: [],
+              },
+            ],
+          }),
+      };
+    }
+    if (u.includes('fo_secban.csv')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/csv' },
+        text: async () => 'Securities in Ban For Trade Date 24-DEC-2026:\n1,SAIL\n2,AMBUJACEM\n',
+      };
+    }
+    if (u.includes('fo_mktlots.csv')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/csv' },
+        text: async () => 'UNDERLYING,SYMBOL,DEC-26,JAN-27\nNIFTY 50,NIFTY,65,65\n',
+      };
+    }
+    return {
+      ok: false,
+      status: 404,
+      headers: { get: () => 'text/plain' },
+      text: async () => 'Not found',
+      arrayBuffer: async () => new ArrayBuffer(0),
+    };
+  };
+
+  const result = await runDailyRulesSync({
+    fetchImpl: mockFetch,
+    existingRules: { exchangeHolidays: [], mcxHolidays: [], contractCalendar: [], foBanList: [] },
+    nowIso: '2026-12-24T02:00:00Z',
+    usePublicFallbacks: true,
+  });
+
+  assert.equal(result.anyBlockedOrFailed, false);
+  assert.equal(result.nextStatus.sources.NSE.status, 'ok');
+  assert.equal(result.nextStatus.sources.BSE.status, 'ok');
+  assert.equal(result.nextStatus.sources.MCX.status, 'ok');
+  assert.match(result.nextStatus.sources.NSE.message, /Upstox public holidays API/i);
+  assert.match(result.nextStatus.sources.NSE.message, /403/);
+  assert.equal(result.parsedData.exchangeHolidays.length, 1);
+  assert.equal(result.parsedData.mcxHolidays.length, 1);
+  assert.deepEqual(result.parsedData.foBan.symbols, ['SAIL', 'AMBUJACEM']);
+  assert.equal(result.parsedData.lotSnapshots[0].instrument, 'NIFTY');
+
+  const freshness = evaluateRulesFreshness(result.nextStatus, { nowDateIso: '2026-12-24' });
+  assert.equal(freshness.entriesBlocked, false);
 });
 
 test('manual emergency override requires valid public http(s) sourceUrl and can be added/removed', async () => {

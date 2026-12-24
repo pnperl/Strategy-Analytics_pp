@@ -282,7 +282,7 @@ service cloud.firestore {
       }
 
       match /positions/{positionId} {
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(positionId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(positionId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isSignedIn() && isOwner(userId) && resource.data.ownerId == request.auth.uid;
         allow create: if isVerifiedUser() &&
           isValidId(userId) &&
@@ -313,7 +313,7 @@ service cloud.firestore {
       }
 
       match /trades/{tradeId} {
-        allow get: if isSignedIn() && isValidId(userId) && isValidId(tradeId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(tradeId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
         allow list: if isSignedIn() && isOwner(userId) && resource.data.ownerId == request.auth.uid;
         allow create: if isVerifiedUser() &&
           isValidId(userId) &&

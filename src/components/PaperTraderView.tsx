@@ -467,7 +467,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
         <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-4 py-2 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
           <span>
             <strong className="font-bold">New algo entries blocked (exits keep working):</strong>{' '}
-            {rulesFreshness.reason}
+            {rulesFreshness.reason?.replace(/\s*—\s*new algo entries blocked \(exits keep working\)\.?$/i, '')}{' '}
+            Go to <strong>Market Rules → Official Exchange CSV Upload</strong> to refresh.
           </span>
           <span className="font-mono-num text-[11px] opacity-85">
             Rules last updated: {rulesLastUpdated || 'never'}
