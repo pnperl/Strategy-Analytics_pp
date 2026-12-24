@@ -84,6 +84,8 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
     rulesLoaded,
     rulesStatus,
     rulesError,
+    rulesFreshness,
+    rulesLastUpdated,
     metrics,
     cloudSync,
     signInForCloudSync,
@@ -461,6 +463,17 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           Market rules not loaded — paper order entry and F&amp;O quantity calculations are disabled. ({rulesError || 'API error'})
         </div>
       )}
+      {rulesLoaded && rulesFreshness?.entriesBlocked && (
+        <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-4 py-2 text-xs text-rose-800 dark:text-rose-200 flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong className="font-bold">New algo entries blocked (exits keep working):</strong>{' '}
+            {rulesFreshness.reason}
+          </span>
+          <span className="font-mono-num text-[11px] opacity-85">
+            Rules last updated: {rulesLastUpdated || 'never'}
+          </span>
+        </div>
+      )}
       {cloudSync.status === 'synced' ? (
         <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200">
           <span className="font-semibold">
@@ -509,7 +522,13 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           </h1>
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
             Simulated F&amp;O/MCX &amp; equity brokerage with realistic Indian charges, autonomous guardrails, audit trail, loss diagnosis, and server-side bracket safety net
-            {serverSafetyStatus.lastCheckAt ? ` (${serverSafetyStatus.trackedCount} tracked server-side)` : ''}.
+            {serverSafetyStatus.lastCheckAt ? ` (${serverSafetyStatus.trackedCount} tracked server-side)` : ''}.{' '}
+            <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+              Rules last updated: {rulesLastUpdated || 'not yet synced'}
+              {rulesFreshness?.tradingDaysOld !== null && rulesFreshness?.tradingDaysOld !== undefined
+                ? ` (${rulesFreshness.tradingDaysOld}d old)`
+                : ''}
+            </span>
           </p>
         </div>
 

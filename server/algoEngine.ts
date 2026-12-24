@@ -15,6 +15,7 @@ import {
   type OptionLegQuote,
 } from './alternateFeeds';
 import { loadEffectiveMarketRules, rulesAsOf, syncRuntimeHolidaysFromCalendar } from './marketRules';
+import { getRulesFreshnessStatus } from './rulesSync';
 import {
   calcEMA,
   calcRSI,
@@ -735,6 +736,7 @@ export function checkCooldownsAndGuards(params: {
   realizedPnlTodayRs?: number;
   lossesTodayCount?: number;
   rulesLoaded?: boolean;
+  rulesBlockReason?: string | null;
   isMarketOpen: boolean;
   isOpeningChop: boolean;
   isLateEntryCutoff: boolean;
@@ -752,9 +754,11 @@ export function checkCooldownsAndGuards(params: {
   };
   const pass = (rule: string, detail: string) => checklist.push({ rule, status: 'PASS', detail });
 
-  // 1. Rules loaded
+  // 1. Rules loaded & freshness gate (entries only — exits always keep working)
   if (params.rulesLoaded === false) {
     fail('Market Rules', 'Market rules not loaded');
+  } else if (params.rulesBlockReason) {
+    fail('Rules Freshness', params.rulesBlockReason);
   } else {
     pass('Market Rules', 'Loaded');
   }
@@ -1150,6 +1154,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
 
   const sym = allowed.id;
   syncRuntimeHolidaysFromCalendar();
+  const rulesFreshness = getRulesFreshnessStatus(getIstParts(new Date(nowMs)).dateStr).freshness;
   const feedMode: FeedMode = req.mode === 'sample' ? 'sample' : req.mode === 'yahoo' ? 'yahoo' : 'groww';
   const session = getMarketSession(allowed.marketGroup, new Date(nowMs), getFnoSpec(sym).exchange);
   const cfg: AlgoEvaluateConfigInput = {
@@ -1352,6 +1357,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
       thresholds: segThresholds,
       logicSummary: [
         `Session (${session.istTimeStr} IST): ${session.label} — ${session.detail}`,
+        `${rulesFreshness.summary}${rulesFreshness.entriesBlocked ? ' [ENTRIES BLOCKED — exits active]' : ''}`,
         `Trend Rule (${segThresholds.segmentKey}${spec.marketGroup === 'MCX' ? ' · proxy candles' : ''}): ${trendRuleMatched}`,
         `Score & Bias: ${direction.score >= 0 ? '+' : ''}${direction.score} (≥+20 BULL, ≤-20 BEAR) → ${direction.bias}`,
         `Confidence Formula: clamp(35, 92, round(45 + |${direction.score}| × 0.6)) = round(${rawConf.toFixed(1)}) = ${direction.confidencePct}% (min ${cfg.minConfidencePct}%)`,
@@ -1530,6 +1536,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
       realizedPnlTodayRs: req.realizedPnlTodayRs,
       lossesTodayCount: req.lossesTodayCount,
       rulesLoaded: req.rulesLoaded,
+      rulesBlockReason: rulesFreshness.entriesBlocked ? rulesFreshness.reason : null,
       isMarketOpen: session.isOpen,
       isOpeningChop: session.isOpeningChop,
       isLateEntryCutoff: session.isLateEntryCutoff,
@@ -1817,6 +1824,7 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
       realizedPnlTodayRs: req.realizedPnlTodayRs,
       lossesTodayCount: req.lossesTodayCount,
       rulesLoaded: req.rulesLoaded,
+      rulesBlockReason: rulesFreshness.entriesBlocked ? rulesFreshness.reason : null,
       isMarketOpen: session.isOpen,
       isOpeningChop: session.isOpeningChop,
       isLateEntryCutoff: session.isLateEntryCutoff,

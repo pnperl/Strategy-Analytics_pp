@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "lastUpdated": null,
+  "lastRunAt": null,
+  "maxTradingDays": 2,
+  "sources": {
+    "NSE": {
+      "exchange": "NSE",
+      "status": "not_run",
+      "lastUpdated": null,
+      "lastAttemptAt": null,
+      "httpStatus": null,
+      "sourceUrl": "https://www.nseindia.com/api/holiday-master?type=trading",
+      "message": "Daily GitHub Actions updater has not run yet. Run the workflow or upload an official NSE CSV.",
+      "csvFallbackHint": "Upload holidays, contracts, corporateActions, or foBan CSV in Market Rules."
+    },
+    "BSE": {
+      "exchange": "BSE",
+      "status": "not_run",
+      "lastUpdated": null,
+      "lastAttemptAt": null,
+      "httpStatus": null,
+      "sourceUrl": "https://www.bseindia.com/markets/MarketInfo/DispNewNoticesCirculars.aspx",
+      "message": "Daily GitHub Actions updater has not run yet. Run the workflow or upload an official BSE CSV.",
+      "csvFallbackHint": "Upload holidays, contracts, or corporateActions CSV in Market Rules."
+    },
+    "MCX": {
+      "exchange": "MCX",
+      "status": "not_run",
+      "lastUpdated": null,
+      "lastAttemptAt": null,
+      "httpStatus": null,
+      "sourceUrl": "https://www.mcxindia.com/market-operations/trading-survelliance/trading-holidays",
+      "message": "Daily GitHub Actions updater has not run yet. Run the workflow or upload an official MCX CSV.",
+      "csvFallbackHint": "Upload holidays or contracts CSV in Market Rules."
+    }
+  },
+  "notes": "Initial honest status before the first scheduled GitHub Actions run (.github/workflows/daily-market-rules.yml). Never updated directly without a merged PR or explicit admin-authenticated manual override/CSV upload."
+}

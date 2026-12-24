@@ -14,13 +14,33 @@ import {
   type ResolvedRulesAsOf,
   type RuleCompletenessEntry,
 } from './rulesResolver';
+import type {
+  RulesFreshnessResult,
+  RulesSyncSourceReport,
+  RulesSyncStatusFile,
+} from './rulesFreshness';
 
 export {
   rulesAsOf,
   type MarketRuleRow,
   type ResolvedRulesAsOf,
   type RuleCompletenessEntry,
+  type RulesFreshnessResult,
+  type RulesSyncSourceReport,
+  type RulesSyncStatusFile,
 };
+
+export interface EmergencyClosureOverride {
+  id: string;
+  date: string;
+  exchange: 'NSE' | 'BSE' | 'MCX' | 'ALL';
+  name: string;
+  sourceUrl: string;
+  reason: string;
+  morningClosed?: boolean;
+  eveningClosed?: boolean;
+  createdAt: string;
+}
 
 export type MarketRulesConfig = MarketRulesStore;
 
@@ -55,6 +75,10 @@ export interface MarketRulesApiResponse {
     unverifiedCalendarEvents: number;
     unverifiedHolidays: number;
   };
+  syncStatus?: RulesSyncStatusFile;
+  freshness?: RulesFreshnessResult;
+  rulesLastUpdated?: string | null;
+  emergencyOverrides?: EmergencyClosureOverride[];
 }
 
 export type MarketRulesLoadStatus = 'loading' | 'loaded' | 'error';
@@ -66,6 +90,9 @@ export interface MarketRulesRuntimeState {
   rules: MarketRulesConfig | null;
   rulesVersion: string | null;
   warnings: ConfigAuditWarning[];
+  syncStatus: RulesSyncStatusFile | null;
+  freshness: RulesFreshnessResult | null;
+  rulesLastUpdated: string | null;
 }
 
 let state: MarketRulesRuntimeState = {
@@ -75,6 +102,9 @@ let state: MarketRulesRuntimeState = {
   rules: null,
   rulesVersion: null,
   warnings: [],
+  syncStatus: null,
+  freshness: null,
+  rulesLastUpdated: null,
 };
 
 type Listener = (next: MarketRulesRuntimeState) => void;
@@ -139,13 +169,17 @@ export function clearMarketRulesFromRuntime(errorMessage: string): void {
     rules: null,
     rulesVersion: null,
     warnings: [],
+    syncStatus: null,
+    freshness: null,
+    rulesLastUpdated: null,
   };
   emitState();
 }
 
 export function applyMarketRulesToRuntime(
   rules: MarketRulesConfig,
-  warnings: ConfigAuditWarning[] = []
+  warnings: ConfigAuditWarning[] = [],
+  syncMeta?: { syncStatus?: RulesSyncStatusFile; freshness?: RulesFreshnessResult; rulesLastUpdated?: string | null }
 ): void {
   const version = rules.rulesVersion || computeRulesVersionHash(rules);
   const withVersion: MarketRulesConfig = { ...rules, rulesVersion: version };
@@ -178,6 +212,9 @@ export function applyMarketRulesToRuntime(
     rules: withVersion,
     rulesVersion: version,
     warnings,
+    syncStatus: syncMeta?.syncStatus ?? state.syncStatus,
+    freshness: syncMeta?.freshness ?? state.freshness,
+    rulesLastUpdated: syncMeta?.rulesLastUpdated ?? syncMeta?.freshness?.lastUpdated ?? state.rulesLastUpdated,
   };
   emitState();
 }
@@ -191,7 +228,11 @@ export async function fetchAndApplyMarketRules(): Promise<MarketRulesApiResponse
     }
     const data = (await resp.json()) as MarketRulesApiResponse;
     if (data?.ok && data.rules) {
-      applyMarketRulesToRuntime(data.rules, data.audit?.warnings || []);
+      applyMarketRulesToRuntime(data.rules, data.audit?.warnings || [], {
+        syncStatus: data.syncStatus,
+        freshness: data.freshness,
+        rulesLastUpdated: data.rulesLastUpdated,
+      });
       return data;
     }
     clearMarketRulesFromRuntime('Invalid response from /api/config/rules');

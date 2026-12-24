@@ -26,6 +26,7 @@ import {
   getMarketRulesState,
   subscribeMarketRules,
   type MarketRulesLoadStatus,
+  type RulesFreshnessResult,
 } from '../lib/marketRulesClient';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import { auth, googleProvider } from '../lib/firebase';
@@ -587,6 +588,8 @@ export interface PaperContextValue {
   rulesLoaded: boolean;
   rulesStatus: MarketRulesLoadStatus;
   rulesError: string | null;
+  rulesFreshness: RulesFreshnessResult | null;
+  rulesLastUpdated: string | null;
   metrics: {
     deployed: number;
     unrealised: number;
@@ -1984,6 +1987,8 @@ export function PaperProvider({
     rulesLoaded: rulesState.loaded,
     rulesStatus: rulesState.status,
     rulesError: rulesState.error,
+    rulesFreshness: rulesState.freshness,
+    rulesLastUpdated: rulesState.rulesLastUpdated,
     metrics,
     quoteTickVersion,
   };

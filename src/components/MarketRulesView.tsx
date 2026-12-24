@@ -6,16 +6,50 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import {
+  type EmergencyClosureOverride,
   type MarketRuleRow,
   type MarketRulesApiResponse,
   type MarketRulesConfig,
+  type RulesSyncSourceReport,
   applyMarketRulesToRuntime,
   fetchAndApplyMarketRules,
 } from '../lib/marketRulesClient';
 import { exportCsv, exportJson } from '../lib/exportUtils';
+
+type CsvDatasetType = 'holidays' | 'contracts' | 'corporateActions' | 'foBan';
+
+const CSV_TEMPLATES: Record<CsvDatasetType, { label: string; sample: string }> = {
+  holidays: {
+    label: 'Exchange Holidays',
+    sample: 'date,name,exchange,morningClosed,eveningClosed,sourceUrl\n2026-10-20,Sample Holiday,NSE,true,true,https://www.nseindia.com/resources/exchange-communication-holidays\n',
+  },
+  contracts: {
+    label: 'Contract Calendar (Expiries & Lots)',
+    sample: 'instrument,exchange,expiry,contractType,lotSize,effectiveFrom,sourceUrl\nNIFTY,NSE,2026-12-29,MONTHLY,65,2026-12-01,https://www.nseindia.com/products-services/equity-derivatives-nifty50\n',
+  },
+  corporateActions: {
+    label: 'Corporate Actions',
+    sample: 'id,symbol,exchange,type,exDate,ratioNum,ratioDen,dividendPerShare,foAdjusted,sourceUrl\nca_sample_div,INFY,NSE,DIVIDEND,2026-11-15,,,20,false,https://www.nseindia.com/companies-listing/corporate-filings-actions\n',
+  },
+  foBan: {
+    label: 'F&O Ban List',
+    sample: 'date,symbols,sourceUrl\n2026-12-23,SAIL;PNB,https://www.nseindia.com/market-data/securities-available-for-trading\n',
+  },
+};
+
+function safeHttpHref(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'https:' || u.protocol === 'http:' ? u.toString() : null;
+  } catch {
+    return null;
+  }
+}
 
 const GROUP_LABELS: Record<string, string> = {
   indexLots: 'Index Lot Sizes',
@@ -65,6 +99,21 @@ export const MarketRulesView: React.FC = () => {
   const [newReviewTrigger, setNewReviewTrigger] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Manual emergency closure override state
+  const [ovrDate, setOvrDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [ovrExchange, setOvrExchange] = useState<'NSE' | 'BSE' | 'MCX' | 'ALL'>('ALL');
+  const [ovrName, setOvrName] = useState('');
+  const [ovrUrl, setOvrUrl] = useState('');
+  const [ovrReason, setOvrReason] = useState('');
+  const [ovrMorningClosed, setOvrMorningClosed] = useState(true);
+  const [ovrEveningClosed, setOvrEveningClosed] = useState(true);
+
+  // CSV upload fallback state
+  const [csvType, setCsvType] = useState<CsvDatasetType>('holidays');
+  const [csvText, setCsvText] = useState('');
+  const [csvResult, setCsvResult] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   const loadRules = async () => {
     const res = await fetchAndApplyMarketRules();
@@ -220,10 +269,128 @@ export const MarketRulesView: React.FC = () => {
     }
   };
 
+  const handleAddEmergencyOverride = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken.trim()) {
+      setMsg({ kind: 'err', text: 'Enter ADMIN_TOKEN to apply a manual emergency closure override.' });
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    try {
+      const resp = await fetch('/api/config/emergency-override', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Token': adminToken.trim(),
+        },
+        body: JSON.stringify({
+          date: ovrDate,
+          exchange: ovrExchange,
+          name: ovrName.trim() || 'Emergency Exchange Closure',
+          sourceUrl: ovrUrl.trim(),
+          reason: ovrReason.trim(),
+          morningClosed: ovrMorningClosed,
+          eveningClosed: ovrEveningClosed,
+        }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      setOvrName('');
+      setOvrUrl('');
+      setOvrReason('');
+      await loadRules();
+      setMsg({ kind: 'ok', text: `Applied emergency closure override for ${ovrDate} (${ovrExchange}).` });
+    } catch (err) {
+      setMsg({ kind: 'err', text: err instanceof Error ? err.message : 'Emergency override failed.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRemoveEmergencyOverride = async (id: string) => {
+    if (!adminToken.trim()) {
+      setMsg({ kind: 'err', text: 'Enter ADMIN_TOKEN to remove an emergency closure override.' });
+      return;
+    }
+    setBusy(true);
+    setMsg(null);
+    try {
+      const resp = await fetch(`/api/config/emergency-override/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { 'X-Admin-Token': adminToken.trim() },
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      await loadRules();
+      setMsg({ kind: 'ok', text: 'Removed emergency closure override.' });
+    } catch (err) {
+      setMsg({ kind: 'err', text: err instanceof Error ? err.message : 'Failed to remove override.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCsvFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      setCsvText(text);
+      setCsvResult({ kind: 'ok', text: `Loaded ${file.name} (${text.split(/\r?\n/).filter(Boolean).length} lines). Click Upload & Validate CSV.` });
+    } catch {
+      setCsvResult({ kind: 'err', text: 'Unable to read selected CSV file.' });
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleUploadCsv = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken.trim()) {
+      setCsvResult({ kind: 'err', text: 'Enter ADMIN_TOKEN above before uploading CSV data.' });
+      return;
+    }
+    if (!csvText.trim()) {
+      setCsvResult({ kind: 'err', text: 'Paste CSV content or select a CSV file first.' });
+      return;
+    }
+    setBusy(true);
+    setCsvResult(null);
+    try {
+      const resp = await fetch('/api/config/upload-csv', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Admin-Token': adminToken.trim(),
+        },
+        body: JSON.stringify({ datasetType: csvType, csvText }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      await loadRules();
+      setCsvResult({
+        kind: 'ok',
+        text: `Imported ${data.addedCount} new ${csvType} row(s) (${data.skippedDuplicates} duplicate/updated). Exchanges refreshed: ${(data.exchangesCovered || []).join(', ')}.`,
+      });
+      setCsvText('');
+    } catch (err) {
+      setCsvResult({ kind: 'err', text: err instanceof Error ? err.message : 'CSV upload failed.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const badgeClass = (badge: 'ok' | 'amber' | 'red') => {
     if (badge === 'red') return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40';
     if (badge === 'amber') return 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40';
     return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40';
+  };
+
+  const syncBadgeClass = (status: RulesSyncSourceReport['status']) => {
+    if (status === 'ok') return 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40';
+    if (status === 'blocked' || status === 'failed') return 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40';
+    return 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40';
   };
 
   return (
@@ -296,6 +463,66 @@ export const MarketRulesView: React.FC = () => {
           Hosting storage may reset; export and commit <span className="font-mono-num font-semibold">config/market-rules.json</span> to keep changes.
           {meta?.hasOverride && ' (Server override currently active: data/rules.override.json)'}
         </span>
+      </div>
+
+      {/* Daily Sync Status ("Rules last updated") */}
+      <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-3.5 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
+            Rules last updated:{' '}
+            <span className="font-mono-num">
+              {meta?.freshness?.lastUpdated || 'Not yet synced'}
+            </span>
+            {meta?.freshness?.tradingDaysOld !== null && meta?.freshness?.tradingDaysOld !== undefined && (
+              <span className="ml-1.5 font-normal text-slate-500 dark:text-slate-400">
+                ({meta.freshness.tradingDaysOld} trading day{meta.freshness.tradingDaysOld === 1 ? '' : 's'} old · max {meta.freshness.maxTradingDays})
+              </span>
+            )}
+          </div>
+          <span
+            className={`px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${
+              meta?.freshness?.entriesBlocked
+                ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40'
+            }`}
+          >
+            {meta?.freshness?.entriesBlocked ? 'Entries Blocked (Exits Active)' : 'Sync Fresh'}
+          </span>
+        </div>
+
+        {meta?.freshness?.reason && (
+          <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-800 dark:text-rose-200">
+            {meta.freshness.reason}
+          </div>
+        )}
+
+        {meta?.syncStatus?.sources && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+            {(['NSE', 'BSE', 'MCX'] as const).map((ex) => {
+              const s = meta.syncStatus!.sources[ex];
+              const href = safeHttpHref(s?.sourceUrl);
+              return (
+                <div key={ex} className="rounded border border-slate-200/70 dark:border-[#23314c]/70 p-2 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono-num font-bold text-slate-900 dark:text-slate-100">{ex}</span>
+                    <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase ${syncBadgeClass(s.status)}`}>
+                      {s.status}{s.httpStatus ? ` (${s.httpStatus})` : ''}
+                    </span>
+                  </div>
+                  <div className="text-[10.5px] text-slate-600 dark:text-slate-300">{s.message}</div>
+                  <div className="flex items-center justify-between text-[10px] font-mono-num text-slate-500 dark:text-slate-400">
+                    <span>Updated: {s.lastUpdated || 'never'}</span>
+                    {href && (
+                      <a href={href} target="_blank" rel="noopener noreferrer" className="underline hover:text-amber-500">
+                        Source
+                      </a>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Admin save bar */}
@@ -463,6 +690,140 @@ export const MarketRulesView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Manual Emergency Closure Override (with mandatory source link) */}
+      <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-4 space-y-3">
+        <div>
+          <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+            Manual Emergency Closure Override
+          </h3>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            Live rules never change without a merged PR. For urgent unscheduled closures, add an admin override with an official http/https source link.
+          </p>
+        </div>
+        <form onSubmit={handleAddEmergencyOverride} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+          <input type="date" value={ovrDate} onChange={(e) => setOvrDate(e.target.value)} required className="h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+          <select value={ovrExchange} onChange={(e) => setOvrExchange(e.target.value as 'NSE' | 'BSE' | 'MCX' | 'ALL')} className="h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623]">
+            <option value="ALL">ALL (NSE + BSE + MCX)</option>
+            <option value="NSE">NSE only</option>
+            <option value="BSE">BSE only</option>
+            <option value="MCX">MCX only</option>
+          </select>
+          <input value={ovrName} onChange={(e) => setOvrName(e.target.value)} placeholder="Closure name" required className="h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623]" />
+          <input type="url" value={ovrUrl} onChange={(e) => setOvrUrl(e.target.value)} placeholder="https:// official circular link" required className="h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623]" />
+          <input value={ovrReason} onChange={(e) => setOvrReason(e.target.value)} placeholder="Reason (min 5 chars)" required className="sm:col-span-2 h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623]" />
+          {(ovrExchange === 'MCX' || ovrExchange === 'ALL') && (
+            <div className="flex items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300">
+              <label className="inline-flex items-center gap-1">
+                <input type="checkbox" checked={ovrMorningClosed} onChange={(e) => setOvrMorningClosed(e.target.checked)} /> MCX AM
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <input type="checkbox" checked={ovrEveningClosed} onChange={(e) => setOvrEveningClosed(e.target.checked)} /> MCX PM
+              </label>
+            </div>
+          )}
+          <div className="flex items-center justify-end">
+            <button type="submit" disabled={busy} className="h-8 px-3 rounded bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-semibold cursor-pointer">
+              Apply Override
+            </button>
+          </div>
+        </form>
+
+        {(meta?.emergencyOverrides || []).length > 0 && (
+          <div className="space-y-1.5 pt-1">
+            {(meta?.emergencyOverrides || []).map((ov: EmergencyClosureOverride) => {
+              const href = safeHttpHref(ov.sourceUrl);
+              return (
+                <div key={ov.id} className="flex flex-wrap items-center justify-between gap-2 rounded border border-rose-500/30 bg-rose-500/5 px-2.5 py-1.5 text-[11px]">
+                  <div className="space-y-0.5">
+                    <span className="font-mono-num font-bold">{ov.date}</span> · <span className="font-semibold">{ov.exchange}</span> · {ov.name} — {ov.reason}{' '}
+                    {href && (
+                      <a href={href} target="_blank" rel="noopener noreferrer" className="underline text-amber-600 dark:text-amber-400">
+                        source
+                      </a>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleRemoveEmergencyOverride(ov.id)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-500/40 text-rose-600 dark:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" /> Remove
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* CSV Upload Fallback Screen (when exchange sites block automated access) */}
+      <form onSubmit={handleUploadCsv} className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+              Official Exchange CSV Upload (Fallback)
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              If NSE, BSE, or MCX blocks automated checks, download the official CSV manually and upload it here. Automated workarounds are never used.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={csvType}
+              onChange={(e) => setCsvType(e.target.value as CsvDatasetType)}
+              className="h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] text-xs"
+            >
+              {(Object.keys(CSV_TEMPLATES) as CsvDatasetType[]).map((k) => (
+                <option key={k} value={k}>{CSV_TEMPLATES[k].label}</option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => {
+                const tpl = CSV_TEMPLATES[csvType];
+                const rows = tpl.sample.trim().split('\n').map((line) => line.split(','));
+                exportCsv(`sample-${csvType}.csv`, rows);
+              }}
+              className="h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Download className="w-3 h-3" /> Sample CSV
+            </button>
+            <button
+              type="button"
+              onClick={() => csvFileInputRef.current?.click()}
+              className="h-8 px-2.5 rounded border border-slate-300 dark:border-[#23314c] text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Upload className="w-3 h-3" /> Choose CSV
+            </button>
+            <input ref={csvFileInputRef} type="file" accept=".csv,text/csv" onChange={handleCsvFileSelect} className="hidden" />
+          </div>
+        </div>
+        <textarea
+          value={csvText}
+          onChange={(e) => setCsvText(e.target.value)}
+          rows={4}
+          placeholder={CSV_TEMPLATES[csvType].sample.trim()}
+          className="w-full p-2.5 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] text-[11px] font-mono-num"
+        />
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-[11px]">
+            {csvResult && (
+              <span className={csvResult.kind === 'ok' ? 'text-emerald-700 dark:text-emerald-300' : 'text-rose-700 dark:text-rose-300'}>
+                {csvResult.text}
+              </span>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="h-8 px-3 rounded bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 text-xs font-bold cursor-pointer disabled:opacity-50"
+          >
+            Upload &amp; Validate CSV
+          </button>
+        </div>
+      </form>
     </div>
   );
 };

@@ -24,6 +24,13 @@ import {
   saveMarketRulesOverride,
 } from './server/marketRules.ts';
 import {
+  addEmergencyOverride,
+  getRulesFreshnessStatus,
+  ingestRulesCsv,
+  initRulesSyncStorage,
+  removeEmergencyOverride,
+} from './server/rulesSync.ts';
+import {
   getConfigAuditStatus,
   runConfigAudit,
   startConfigAuditLoop,
@@ -1590,6 +1597,7 @@ app.get('/api/config/rules', (_req: Request, res: Response) => {
     const loaded = loadEffectiveMarketRules();
     const storage = getStorageStatus();
     const audit = getConfigAuditStatus();
+    const syncInfo = getRulesFreshnessStatus();
     res.json({
       ok: true,
       rules: loaded.rules,
@@ -1599,12 +1607,79 @@ app.get('/api/config/rules', (_req: Request, res: Response) => {
       staleness: loaded.staleness,
       storage,
       audit,
+      syncStatus: syncInfo.syncStatus,
+      freshness: syncInfo.freshness,
+      rulesLastUpdated: syncInfo.freshness.lastUpdated,
+      emergencyOverrides: syncInfo.emergencyOverrides,
       persistenceNotice:
         storage.warning || 'Hosted database configured; overrides persist across restarts.',
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to load market rules.' });
   }
+});
+
+app.get('/api/config/sync-status', (_req: Request, res: Response) => {
+  try {
+    const syncInfo = getRulesFreshnessStatus();
+    res.json({ ok: true, ...syncInfo });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to load rules sync status.' });
+  }
+});
+
+app.post('/api/config/emergency-override', adminRateLimit, requireAdminToken, async (req: Request, res: Response) => {
+  const result = await addEmergencyOverride({
+    date: req.body?.date,
+    exchange: req.body?.exchange,
+    name: req.body?.name,
+    sourceUrl: req.body?.sourceUrl,
+    reason: req.body?.reason,
+    morningClosed: req.body?.morningClosed,
+    eveningClosed: req.body?.eveningClosed,
+  });
+  if (!result.ok) {
+    res.status(400).json({ ok: false, error: result.error });
+    return;
+  }
+  const loaded = loadEffectiveMarketRules();
+  const syncInfo = getRulesFreshnessStatus();
+  res.json({
+    ok: true,
+    override: result.override,
+    rules: loaded.rules,
+    ...syncInfo,
+  });
+});
+
+app.delete('/api/config/emergency-override/:id', adminRateLimit, requireAdminToken, async (req: Request, res: Response) => {
+  const result = await removeEmergencyOverride(req.params.id);
+  if (!result.ok) {
+    res.status(400).json({ ok: false, error: result.error });
+    return;
+  }
+  const loaded = loadEffectiveMarketRules();
+  const syncInfo = getRulesFreshnessStatus();
+  res.json({
+    ok: true,
+    rules: loaded.rules,
+    ...syncInfo,
+  });
+});
+
+app.post('/api/config/upload-csv', adminRateLimit, requireAdminToken, async (req: Request, res: Response) => {
+  const result = await ingestRulesCsv(req.body?.datasetType, req.body?.csvText);
+  if (!result.ok) {
+    res.status(400).json({ ok: false, error: result.error });
+    return;
+  }
+  const loaded = loadEffectiveMarketRules();
+  const syncInfo = getRulesFreshnessStatus();
+  res.json({
+    ...result,
+    rules: loaded.rules,
+    ...syncInfo,
+  });
 });
 
 app.get('/api/config/rules-as-of', (req: Request, res: Response) => {
@@ -1629,6 +1704,7 @@ app.post('/api/config/rules', adminRateLimit, requireAdminToken, async (req: Req
   const loaded = loadEffectiveMarketRules();
   const storage = getStorageStatus();
   const audit = runConfigAudit();
+  const syncInfo = getRulesFreshnessStatus();
   res.json({
     ok: true,
     rules: loaded.rules,
@@ -1638,6 +1714,10 @@ app.post('/api/config/rules', adminRateLimit, requireAdminToken, async (req: Req
     staleness: loaded.staleness,
     storage,
     audit,
+    syncStatus: syncInfo.syncStatus,
+    freshness: syncInfo.freshness,
+    rulesLastUpdated: syncInfo.freshness.lastUpdated,
+    emergencyOverrides: syncInfo.emergencyOverrides,
     persistenceNotice:
       storage.warning || 'Hosted database configured; overrides persist across restarts.',
   });
@@ -1648,6 +1728,7 @@ app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, asyn
   const loaded = loadEffectiveMarketRules();
   const storage = getStorageStatus();
   const audit = runConfigAudit();
+  const syncInfo = getRulesFreshnessStatus();
   res.json({
     ok: true,
     rules: loaded.rules,
@@ -1657,6 +1738,10 @@ app.delete('/api/config/rules/override', adminRateLimit, requireAdminToken, asyn
     staleness: loaded.staleness,
     storage,
     audit,
+    syncStatus: syncInfo.syncStatus,
+    freshness: syncInfo.freshness,
+    rulesLastUpdated: syncInfo.freshness.lastUpdated,
+    emergencyOverrides: syncInfo.emergencyOverrides,
   });
 });
 
@@ -2046,6 +2131,7 @@ startNewsCalendarPoller();
 
 async function start() {
   await initMarketRulesStorage();
+  await initRulesSyncStorage();
   await initBracketSafetyStorage();
   startConfigAuditLoop();
   const st = getStorageStatus();

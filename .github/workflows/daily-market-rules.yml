@@ -1,0 +1,56 @@
+name: Daily Market Rules Sync
+
+on:
+  schedule:
+    # 07:30 IST = 02:00 UTC (weekdays before 08:00 IST)
+    - cron: '0 2 * * 1-5'
+    # 18:00 IST = 12:30 UTC (weekdays after F&O close, CAS post-close & EOD circulars)
+    - cron: '30 12 * * 1-5'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: daily-market-rules-sync
+  cancel-in-progress: false
+
+jobs:
+  sync-market-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Run official exchange rules updater (no bot-bypass)
+        run: node scripts/update-market-rules.mjs
+
+      - name: Validate rules JSON integrity
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const rules = JSON.parse(fs.readFileSync('config/market-rules.json', 'utf8'));
+            const status = JSON.parse(fs.readFileSync('config/rules-sync-status.json', 'utf8'));
+            if (!rules.groups || typeof rules.groups !== 'object') throw new Error('Invalid market-rules.json');
+            if (!status.sources || !status.sources.NSE || !status.sources.BSE || !status.sources.MCX) throw new Error('Invalid rules-sync-status.json');
+            console.log('Validated market-rules.json and rules-sync-status.json');
+          "
+
+      - name: Open Pull Request for human review (never auto-merges)
+        uses: peter-evans/create-pull-request@v7
+        with:
+          branch: bot/daily-market-rules-sync
+          delete-branch: false
+          commit-message: 'chore(rules): daily official exchange rules sync check'
+          title: 'Daily Market Rules Sync — Review before merge'
+          body-path: rules-sync-pr-summary.md
+          add-paths: |
+            config/rules-sync-status.json
+            config/market-rules.json
