@@ -574,9 +574,12 @@ export const MultiTfChartPanel: React.FC<MultiTfChartPanelProps> = ({
       <div className="xl:col-span-4 space-y-3">
         <div className="border border-slate-200 dark:border-[#23314c] rounded-lg bg-white dark:bg-[#0f1623] p-3.5 space-y-3">
           <div>
-            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">Verified Multi-TF S&amp;R Zones</h3>
+            <h3 className="text-sm font-bold text-slate-900 dark:text-slate-50">
+              Verified Multi-TF S&amp;R Zones{spec.marketGroup === 'MCX' ? ' (proxy candles)' : ''}
+            </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              Aggregates 5m, 15m, 1H, 1D pivots &amp; OI walls with ±{spec.srBufferPct}% volatility buffer.
+              Aggregates 5m, 15m, 1H, 1D pivots &amp; OI walls with ±{spec.srBufferPct}% volatility buffer
+              {spec.marketGroup === 'MCX' ? ' · derived from rescaled Yahoo futures proxy candles.' : '.'}
             </p>
           </div>
 

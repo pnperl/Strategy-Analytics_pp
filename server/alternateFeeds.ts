@@ -390,6 +390,7 @@ export interface OptionLegQuote {
   chgPct: number;
   bid: number;
   ask: number;
+  bidAskEstimated?: boolean;
   oi: number;
   prevOi: number;
   oiChg: number;
@@ -937,6 +938,7 @@ function buildIndexLeg(
     chgPct: Number(chgPct.toFixed(2)),
     bid,
     ask,
+    bidAskEstimated: ltp > 0,
     oi,
     prevOi,
     oiChg,
@@ -1137,6 +1139,7 @@ function buildMcxLeg(
     chgPct: Number(chgPct.toFixed(2)),
     bid,
     ask,
+    bidAskEstimated: ltp > 0,
     oi,
     prevOi,
     oiChg,
@@ -1290,6 +1293,7 @@ function buildSampleChain(
         chgPct: 0,
         bid,
         ask,
+        bidAskEstimated: true,
         oi,
         prevOi: oi,
         oiChg: 0,
@@ -1546,7 +1550,7 @@ export async function getCandles(
       c: Number((b.c * scale).toFixed(2)),
       v: b.v,
     }));
-    sourceLabel = `Yahoo Futures Rescaled to ${chain.sourceLabel}`;
+    sourceLabel = `Yahoo Futures Proxy Candles (rescaled to ${chain.sourceLabel})`;
     if (underlyingBars.length) candleCache.set(cacheKey, { data: underlyingBars, fetchedAt: Date.now() });
   }
 

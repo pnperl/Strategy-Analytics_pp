@@ -43,6 +43,13 @@ import {
   syncAccountSummaryToCloud,
   upsertCloudPosition,
 } from '../lib/paperCloudSync';
+import {
+  DEFAULT_SLIPPAGE_PCT_PER_SIDE,
+  backupLocalPaperState,
+  clampSlippagePct,
+  computeSlippageFillPrice,
+  mergeById,
+} from '../lib/paperSyncHelpers';
 
 export interface CloudSyncState {
   status: 'disconnected' | 'connecting' | 'synced' | 'error';
@@ -91,6 +98,9 @@ export interface UnifiedPaperPosition {
   entryNearestSupportDistPct?: number | null;
   entryNearestResistance?: number | null;
   entryNearestResistanceDistPct?: number | null;
+  rawEntryPrice?: number | null;
+  entrySlippagePct?: number | null;
+  entrySlippageAmt?: number | null;
 }
 
 export interface PendingPaperOrder {
@@ -157,6 +167,12 @@ export interface UnifiedPaperTrade {
   entryNearestResistance?: number | null;
   entryNearestResistanceDistPct?: number | null;
   exitIv?: number | null;
+  rawEntryPrice?: number | null;
+  entrySlippagePct?: number | null;
+  entrySlippageAmt?: number | null;
+  rawExitPrice?: number | null;
+  exitSlippagePct?: number | null;
+  exitSlippageAmt?: number | null;
 }
 
 export interface PaperLogEntry {
@@ -228,6 +244,7 @@ export interface AlgoFnoConfig {
   riskPct: number;
   rrRatio: number;
   allowShorts: boolean;
+  slippagePctPerSide: number; // assumption, default 0.5% per side
 }
 
 export interface PaperAccountData {
@@ -275,6 +292,7 @@ export const DEFAULT_ALGO_CONFIG: AlgoFnoConfig = {
   riskPct: 1,
   rrRatio: 2,
   allowShorts: true,
+  slippagePctPerSide: DEFAULT_SLIPPAGE_PCT_PER_SIDE,
 };
 
 const MCX_LEGACY_RENAMES: Record<string, string> = {
@@ -368,6 +386,7 @@ export function migratePaperAccountState(raw: Record<string, unknown>): PaperAcc
         maxHoldMinutes: Math.round(clampNum(legacyAlgo.maxHoldMinutes, 90, 15, 360)),
         chimePreset,
         chimeVolume: clampNum(legacyAlgo.chimeVolume, 0.55, 0.1, 1.0),
+        slippagePctPerSide: clampSlippagePct(legacyAlgo.slippagePctPerSide, DEFAULT_SLIPPAGE_PCT_PER_SIDE),
       }
     : {
         ...DEFAULT_ALGO_CONFIG,
@@ -632,6 +651,8 @@ export function PaperProvider({
   });
   const cloudReadyRef = useRef(false);
   const cloudAccountExistsRef = useRef(false);
+  const cloudPositionsSyncedRef = useRef(false);
+  const cloudTradesSyncedRef = useRef(false);
   const lastCloudHashRef = useRef<{
     accountHash: string;
     positions: Map<string, string>;
@@ -652,6 +673,8 @@ export function PaperProvider({
       if (!u) {
         cloudReadyRef.current = false;
         cloudAccountExistsRef.current = false;
+        cloudPositionsSyncedRef.current = false;
+        cloudTradesSyncedRef.current = false;
         lastCloudHashRef.current = { accountHash: '', positions: new Map(), tradeIds: new Set() };
         setCloudSync({
           status: 'disconnected',
@@ -708,6 +731,13 @@ export function PaperProvider({
         await ensureCloudUserDoc(uid, cloudUser.displayName);
         if (cancelled) return;
 
+        // Always back up local paper state before the first cloud merge for this account
+        try {
+          backupLocalPaperState(window.localStorage, accountLatestRef.current, { uid });
+        } catch {
+          // ignore storage errors
+        }
+
         const exists = await loadCloudPaperExists(uid);
         if (cancelled) return;
 
@@ -758,12 +788,23 @@ export function PaperProvider({
           },
           onPositions: (remotePositions) => {
             if (cancelled) return;
-            const nextMap = new Map<string, string>();
+            const remoteMap = new Map<string, string>();
             for (const p of remotePositions) {
-              nextMap.set(sanitizeFirestoreId(p.id), buildPositionBracketHash(p));
+              remoteMap.set(sanitizeFirestoreId(p.id), buildPositionBracketHash(p));
             }
-            lastCloudHashRef.current.positions = nextMap;
-            setAccount((prev) => ({ ...prev, positions: remotePositions }));
+            const isInitial = !cloudPositionsSyncedRef.current;
+            cloudPositionsSyncedRef.current = true;
+            lastCloudHashRef.current.positions = remoteMap;
+            setAccount((prev) => {
+              // Merge local + remote by ID on initial sync so un-uploaded local positions are never dropped
+              if (isInitial) {
+                const { merged } = mergeById(prev.positions, remotePositions, {
+                  normalizeId: sanitizeFirestoreId,
+                });
+                return { ...prev, positions: merged };
+              }
+              return { ...prev, positions: remotePositions };
+            });
             setCloudSync((prev) => ({
               ...prev,
               status: 'synced',
@@ -773,10 +814,18 @@ export function PaperProvider({
           },
           onTrades: (remoteTrades) => {
             if (cancelled) return;
+            cloudTradesSyncedRef.current = true;
             lastCloudHashRef.current.tradeIds = new Set(
               remoteTrades.map((t) => sanitizeFirestoreId(t.id))
             );
-            setAccount((prev) => ({ ...prev, trades: remoteTrades }));
+            // Always merge by ID so local history is NEVER dropped due to a cloud query cap
+            setAccount((prev) => {
+              const { merged } = mergeById(prev.trades, remoteTrades, {
+                normalizeId: sanitizeFirestoreId,
+                sortBy: (a, b) => String(b.closedAt || '').localeCompare(String(a.closedAt || '')),
+              });
+              return { ...prev, trades: merged };
+            });
             setCloudSync((prev) => ({
               ...prev,
               status: 'synced',
@@ -804,6 +853,8 @@ export function PaperProvider({
     return () => {
       cancelled = true;
       cloudReadyRef.current = false;
+      cloudPositionsSyncedRef.current = false;
+      cloudTradesSyncedRef.current = false;
       if (unsubFirestore) unsubFirestore();
     };
   }, [authReady, cloudUser]);
@@ -1111,12 +1162,18 @@ export function PaperProvider({
         if (oldest) closedIdsRef.current.delete(oldest);
       }
 
+      // Apply adverse exit slippage % per side (assumption, default 0.5%)
+      const exitExecSide: 'BUY' | 'SELL' = pos.side === 'BUY' ? 'SELL' : 'BUY';
+      const slipPct = clampSlippagePct(prev.algo.slippagePctPerSide, DEFAULT_SLIPPAGE_PCT_PER_SIDE);
+      const exitSlip = computeSlippageFillPrice(exitPrice, exitExecSide, slipPct);
+      const slippedExitPrice = exitSlip.fillPrice;
+
       const entryNotional = pos.entryPrice * pos.qty;
-      const exitNotional = exitPrice * pos.qty;
+      const exitNotional = slippedExitPrice * pos.qty;
       const grossPnl =
         pos.side === 'BUY'
-          ? (exitPrice - pos.entryPrice) * pos.qty
-          : (pos.entryPrice - exitPrice) * pos.qty;
+          ? (slippedExitPrice - pos.entryPrice) * pos.qty
+          : (pos.entryPrice - slippedExitPrice) * pos.qty;
       const buyTurn = pos.side === 'BUY' ? entryNotional : exitNotional;
       const sellTurn = pos.side === 'BUY' ? exitNotional : entryNotional;
       const charges = estimateIndianCharges(pos.segment, buyTurn, sellTurn, Boolean(pos.isOption)).total;
@@ -1139,7 +1196,7 @@ export function PaperProvider({
         optionType: pos.optionType,
         strike: pos.strike,
         entryPrice: pos.entryPrice,
-        exitPrice,
+        exitPrice: slippedExitPrice,
         entrySpot: pos.entrySpot,
         exitSpot,
         sl: pos.sl,
@@ -1170,6 +1227,12 @@ export function PaperProvider({
         entryNearestResistance: pos.entryNearestResistance ?? null,
         entryNearestResistanceDistPct: pos.entryNearestResistanceDistPct ?? null,
         exitIv: exitMeta?.exitIv ?? null,
+        rawEntryPrice: pos.rawEntryPrice ?? pos.entryPrice,
+        entrySlippagePct: pos.entrySlippagePct ?? 0,
+        entrySlippageAmt: pos.entrySlippageAmt ?? 0,
+        rawExitPrice: exitPrice,
+        exitSlippagePct: exitSlip.slippagePct,
+        exitSlippageAmt: exitSlip.slippageAmt,
       };
 
       const memory: GuardrailMemory = {
@@ -1212,14 +1275,14 @@ export function PaperProvider({
           ...prev,
           cash: prev.cash + entryNotional + netPnl,
           positions: prev.positions.filter((p) => p.id !== pos.id),
-          trades: [trade, ...prev.trades].slice(0, 400),
+          trades: [trade, ...prev.trades],
           guardrailMemory: memory,
           logs: [
             {
               id: uid(),
               ts: nowIso,
               level: 'exit' as const,
-              message: `Closed ${pos.side} ${pos.qty} ${label} @ ${exitPrice.toFixed(2)} (${reason}) · Net ₹${Math.round(netPnl).toLocaleString('en-IN')} (chg ₹${charges.toFixed(0)})`,
+              message: `Closed ${pos.side} ${pos.qty} ${label} @ ${slippedExitPrice.toFixed(2)} (raw ${exitPrice.toFixed(2)}, slip ${exitSlip.slippagePct}% assumed) (${reason}) · Net ₹${Math.round(netPnl).toLocaleString('en-IN')} (chg ₹${charges.toFixed(0)})`,
             },
             ...prev.logs,
           ].slice(0, 150),
@@ -1258,7 +1321,14 @@ export function PaperProvider({
       if (!Number.isFinite(draft.qty) || draft.qty <= 0) {
         return { ok: false, error: 'Quantity must be greater than zero.' };
       }
-      const notional = draft.price * draft.qty;
+      // Apply adverse entry slippage % per side (assumption, default 0.5%) on MARKET orders
+      const entrySlipPct = clampSlippagePct(account.algo.slippagePctPerSide, DEFAULT_SLIPPAGE_PCT_PER_SIDE);
+      const entrySlip =
+        draft.orderType === 'MARKET'
+          ? computeSlippageFillPrice(draft.price, draft.side, entrySlipPct)
+          : { fillPrice: draft.price, slippageAmt: 0, slippagePct: entrySlipPct };
+      const fillPrice = entrySlip.fillPrice;
+      const notional = fillPrice * draft.qty;
       if (notional > account.cash) {
         return { ok: false, error: `Insufficient cash (₹${Math.round(account.cash).toLocaleString('en-IN')} available).` };
       }
@@ -1348,7 +1418,7 @@ export function PaperProvider({
         strike: draft.strike,
         expiryIso: draft.expiryIso,
         dteAtEntry: draft.dteAtEntry,
-        entryPrice: draft.price,
+        entryPrice: fillPrice,
         entrySpot: draft.entrySpot ?? getUnderlyingSpot(draft.symbol) ?? undefined,
         sl: draft.sl,
         target: draft.target,
@@ -1369,6 +1439,9 @@ export function PaperProvider({
         entryNearestSupportDistPct: draft.entryNearestSupportDistPct ?? null,
         entryNearestResistance: draft.entryNearestResistance ?? null,
         entryNearestResistanceDistPct: draft.entryNearestResistanceDistPct ?? null,
+        rawEntryPrice: draft.price,
+        entrySlippagePct: entrySlip.slippagePct,
+        entrySlippageAmt: entrySlip.slippageAmt,
       };
       setAccount((prev) => ({
         ...prev,
@@ -1379,16 +1452,16 @@ export function PaperProvider({
             id: uid(),
             ts: nowIso,
             level: 'exec' as const,
-            message: `${draft.strategy}: ${draft.side} ${draft.qty} ${label} @ ${draft.price.toFixed(2)}${draft.sl ? ` · SL ${draft.sl.toFixed(2)}` : ''}${draft.target ? ` · TG ${draft.target.toFixed(2)}` : ''}`,
+            message: `${draft.strategy}: ${draft.side} ${draft.qty} ${label} @ ${fillPrice.toFixed(2)} (raw ${draft.price.toFixed(2)}, slip ${entrySlip.slippagePct}% assumed)${draft.sl ? ` · SL ${draft.sl.toFixed(2)}` : ''}${draft.target ? ` · TG ${draft.target.toFixed(2)}` : ''}`,
           },
           ...prev.logs,
         ].slice(0, 150),
       }));
-      triggerAlert('entry', `TradeDesk Entry: ${label}`, `${draft.side} ${draft.qty} @ ₹${draft.price.toFixed(2)}`, soundRef.current);
+      triggerAlert('entry', `TradeDesk Entry: ${label}`, `${draft.side} ${draft.qty} @ ₹${fillPrice.toFixed(2)}`, soundRef.current);
       window.TD?.util?.toast?.(`Paper ${draft.side} filled: ${draft.qty} ${label}`, 'green');
       return { ok: true };
     },
-    [account.cash, getUnderlyingSpot, liveOptionTs, liveSpotPrices]
+    [account.algo.slippagePctPerSide, account.cash, getUnderlyingSpot, liveOptionTs, liveSpotPrices]
   );
 
   const editBracket = useCallback((posId: string, sl: number | null, target: number | null) => {

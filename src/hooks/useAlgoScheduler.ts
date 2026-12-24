@@ -17,6 +17,15 @@ import type {
   PaperAccountData,
   UnifiedPaperPosition,
 } from '../context/PaperContext';
+import {
+  acquireOrRenewSchedulerLease,
+  releaseSchedulerLease,
+} from '../lib/paperCloudSync';
+import {
+  SCHEDULER_LEASE_TTL_MS,
+  runWithSingleSchedulerLock,
+  type WebLocksLike,
+} from '../lib/paperSyncHelpers';
 
 export const ALGO_SYMBOL_SPACING_MS = 1300; // 1.2–1.5s sequential spacing
 
@@ -34,6 +43,7 @@ export function computeCountdownSec(nextCycleAtIso: string | null, nowMs = Date.
 export interface AlgoSchedulerBridge {
   account: PaperAccountData;
   rulesLoaded: boolean;
+  cloudUid?: string | null;
   equity: number;
   soundSettings: SoundSettings;
   updateLiveOptionPrice: (contractSymbol: string, ltp: number, ts?: number) => void;
@@ -131,6 +141,10 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
   bridgeRef.current = bridge;
 
   const inFlightRef = useRef(false);
+  const ownerTokenRef = useRef<string>('');
+  if (!ownerTokenRef.current) {
+    ownerTokenRef.current = `sched_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  }
   const mountedRef = useRef(true);
   useEffect(() => {
     mountedRef.current = true;
@@ -147,13 +161,30 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
     const cfg = b.account.algo;
     if (cfg.mode !== 'fno_ai') return;
 
-    inFlightRef.current = true;
-    if (mountedRef.current) setRunning(true);
+    const uid = b.cloudUid || null;
+    const webLocks =
+      typeof navigator !== 'undefined' && 'locks' in navigator
+        ? ((navigator as unknown as { locks?: WebLocksLike }).locks ?? null)
+        : null;
 
-    const nowIso = new Date().toISOString();
-    const intervalMs = Math.max(1, Math.min(240, cfg.intervalMinutes || 30)) * 60_000;
-    const nextIso = new Date(Date.now() + intervalMs).toISOString();
-    b.recordCycleTiming({ lastCycleAt: nowIso, nextCycleAt: nextIso, incrementCycles: true });
+    const guardRes = await runWithSingleSchedulerLock(
+      {
+        scope: uid || 'local',
+        ownerToken: ownerTokenRef.current,
+        locks: webLocks,
+        ttlMs: SCHEDULER_LEASE_TTL_MS,
+        acquireLease: uid ? (token, ttl) => acquireOrRenewSchedulerLease(uid, token, ttl) : undefined,
+        releaseLease: uid ? (token) => releaseSchedulerLease(uid, token) : undefined,
+      },
+      async () => {
+        if (inFlightRef.current) return;
+        inFlightRef.current = true;
+        if (mountedRef.current) setRunning(true);
+
+        const nowIso = new Date().toISOString();
+        const intervalMs = Math.max(1, Math.min(240, cfg.intervalMinutes || 30)) * 60_000;
+        const nextIso = new Date(Date.now() + intervalMs).toISOString();
+        b.recordCycleTiming({ lastCycleAt: nowIso, nextCycleAt: nextIso, incrementCycles: true });
 
     let entered = 0;
     let exited = 0;
@@ -445,6 +476,17 @@ export function useAlgoScheduler(bridge: AlgoSchedulerBridge) {
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setRunning(false);
+    }
+      }
+    );
+
+    if (!guardRes.ran) {
+      const reasonText =
+        guardRes.skippedReason === 'device_lease_held'
+          ? 'Scheduler skipped: another device holds the active lease.'
+          : 'Scheduler skipped: another browser tab is running a cycle.';
+      if (mountedRef.current) setLastStatusText(reasonText);
+      if (opts?.isAuto) b.addLog('skip', reasonText);
     }
   }, []);
 

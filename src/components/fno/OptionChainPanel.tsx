@@ -36,6 +36,10 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
 
   const maxCeOi = Math.max(1, chain.maxCeOi);
   const maxPeOi = Math.max(1, chain.maxPeOi);
+  const hasEstimatedBidAsk = useMemo(
+    () => visibleRows.some((r) => r.ce.bidAskEstimated || r.pe.bidAskEstimated),
+    [visibleRows]
+  );
 
   return (
     <div className="space-y-3">
@@ -86,11 +90,11 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
             disabled={!chain.rows.length}
             onClick={() => {
               const rows: Array<Array<unknown>> = [
-                ['Symbol', 'Expiry', 'Strike', 'CE_LTP', 'CE_ChgPct', 'CE_Bid', 'CE_Ask', 'CE_OI', 'CE_OIChg', 'CE_Vol', 'CE_IV', 'CE_Delta', 'CE_Gamma', 'CE_Theta', 'CE_Vega', 'PE_LTP', 'PE_ChgPct', 'PE_Bid', 'PE_Ask', 'PE_OI', 'PE_OIChg', 'PE_Vol', 'PE_IV', 'PE_Delta', 'PE_Gamma', 'PE_Theta', 'PE_Vega'],
+                ['Symbol', 'Expiry', 'Strike', 'CE_LTP', 'CE_ChgPct', 'CE_Bid', 'CE_Ask', 'CE_BidAskEst', 'CE_OI', 'CE_OIChg', 'CE_Vol', 'CE_IV', 'CE_Delta', 'CE_Gamma', 'CE_Theta', 'CE_Vega', 'PE_LTP', 'PE_ChgPct', 'PE_Bid', 'PE_Ask', 'PE_BidAskEst', 'PE_OI', 'PE_OIChg', 'PE_Vol', 'PE_IV', 'PE_Delta', 'PE_Gamma', 'PE_Theta', 'PE_Vega'],
                 ...chain.rows.map((r) => [
                   chain.symbol, chain.expiry.dateIso, r.strike,
-                  r.ce.ltp, r.ce.chgPct, r.ce.bid, r.ce.ask, r.ce.oi, r.ce.oiChg, r.ce.volume, r.ce.iv, r.ce.delta, r.ce.gamma, r.ce.theta, r.ce.vega,
-                  r.pe.ltp, r.pe.chgPct, r.pe.bid, r.pe.ask, r.pe.oi, r.pe.oiChg, r.pe.volume, r.pe.iv, r.pe.delta, r.pe.gamma, r.pe.theta, r.pe.vega,
+                  r.ce.ltp, r.ce.chgPct, r.ce.bid, r.ce.ask, r.ce.bidAskEstimated ? 'estimated' : 'live', r.ce.oi, r.ce.oiChg, r.ce.volume, r.ce.iv, r.ce.delta, r.ce.gamma, r.ce.theta, r.ce.vega,
+                  r.pe.ltp, r.pe.chgPct, r.pe.bid, r.pe.ask, r.pe.bidAskEstimated ? 'estimated' : 'live', r.pe.oi, r.pe.oiChg, r.pe.volume, r.pe.iv, r.pe.delta, r.pe.gamma, r.pe.theta, r.pe.vega,
                 ]),
               ];
               exportCsv(`${chain.symbol}_option_chain_${chain.expiry.dateIso || 'na'}.csv`, rows);
@@ -129,13 +133,17 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
               <th className="px-2 py-1.5 text-right">OI (ΔOI)</th>
               <th className="px-2 py-1.5 text-right">Vol / IV</th>
               {showGreeks && <th className="px-2 py-1.5 text-right">Delta</th>}
-              <th className="px-2 py-1.5 text-right">Bid / Ask</th>
+              <th className="px-2 py-1.5 text-right" title={hasEstimatedBidAsk ? 'Estimated synthetic bid/ask spread around LTP' : 'Live bid/ask'}>
+                {hasEstimatedBidAsk ? 'Bid / Ask (est.)' : 'Bid / Ask'}
+              </th>
               <th className="px-2 py-1.5 text-right">LTP (%)</th>
               <th className="px-2.5 py-1.5 text-center bg-slate-200/50 dark:bg-[#111a2b] text-slate-700 dark:text-slate-200">
                 Level
               </th>
               <th className="px-2 py-1.5 text-left">LTP (%)</th>
-              <th className="px-2 py-1.5 text-left">Bid / Ask</th>
+              <th className="px-2 py-1.5 text-left" title={hasEstimatedBidAsk ? 'Estimated synthetic bid/ask spread around LTP' : 'Live bid/ask'}>
+                {hasEstimatedBidAsk ? 'Bid / Ask (est.)' : 'Bid / Ask'}
+              </th>
               {showGreeks && <th className="px-2 py-1.5 text-left">Delta</th>}
               <th className="px-2 py-1.5 text-left">Vol / IV</th>
               <th className="px-2 py-1.5 text-left">OI (ΔOI)</th>
@@ -201,8 +209,12 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
                       {row.ce.delta.toFixed(2)}
                     </td>
                   )}
-                  <td className={`px-2 py-1.5 text-right text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap ${ceItm ? 'bg-amber-500/[0.04]' : ''}`}>
+                  <td
+                    title={row.ce.bidAskEstimated ? 'Estimated synthetic bid/ask (±0.25% around LTP)' : undefined}
+                    className={`px-2 py-1.5 text-right text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap ${ceItm ? 'bg-amber-500/[0.04]' : ''}`}
+                  >
                     {formatOptPx(row.ce.bid)} / {formatOptPx(row.ce.ask)}
+                    {row.ce.bidAskEstimated && <span className="ml-1 text-[9px] text-amber-600 dark:text-amber-400">est.</span>}
                   </td>
                   <td
                     onClick={() => !tradeBlocked && row.ce.ltp > 0 && onTradeLeg(row.ce, 'BUY')}
@@ -238,8 +250,12 @@ export const OptionChainPanel: React.FC<OptionChainPanelProps> = ({
                       {row.pe.ltp > 0 ? `${row.pe.chgPct >= 0 ? '+' : ''}${row.pe.chgPct.toFixed(1)}%` : '–'}
                     </div>
                   </td>
-                  <td className={`px-2 py-1.5 text-left text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap ${peItm ? 'bg-blue-500/[0.04]' : ''}`}>
+                  <td
+                    title={row.pe.bidAskEstimated ? 'Estimated synthetic bid/ask (±0.25% around LTP)' : undefined}
+                    className={`px-2 py-1.5 text-left text-[10px] text-slate-500 dark:text-slate-400 whitespace-nowrap ${peItm ? 'bg-blue-500/[0.04]' : ''}`}
+                  >
                     {formatOptPx(row.pe.bid)} / {formatOptPx(row.pe.ask)}
+                    {row.pe.bidAskEstimated && <span className="ml-1 text-[9px] text-amber-600 dark:text-amber-400">est.</span>}
                   </td>
                   {showGreeks && (
                     <td className={`px-2 py-1.5 text-left text-slate-700 dark:text-slate-300 ${peItm ? 'bg-blue-500/[0.04]' : ''}`}>

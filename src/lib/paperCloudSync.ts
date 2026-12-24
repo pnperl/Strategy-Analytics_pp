@@ -4,15 +4,21 @@ import {
   doc,
   getDoc,
   getDocs,
-  limit,
   onSnapshot,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
+import {
+  DEFAULT_SLIPPAGE_PCT_PER_SIDE,
+  SCHEDULER_LEASE_TTL_MS,
+  clampSlippagePct,
+  type SchedulerLeaseAcquireResult,
+} from './paperSyncHelpers';
 import type {
   AlgoFnoConfig,
   PaperAccountData,
@@ -71,6 +77,7 @@ function sanitizeAlgoForCloud(algo: AlgoFnoConfig): Record<string, unknown> {
     riskPct: Math.max(0.1, Math.min(10, Number(algo.riskPct) || 1)),
     rrRatio: Math.max(0.5, Math.min(10, Number(algo.rrRatio) || 2)),
     allowShorts: Boolean(algo.allowShorts),
+    slippagePctPerSide: clampSlippagePct(algo.slippagePctPerSide, DEFAULT_SLIPPAGE_PCT_PER_SIDE),
   };
 }
 
@@ -121,6 +128,9 @@ function sanitizePositionForCloud(uid: string, pos: UnifiedPaperPosition, isCrea
   if (pos.entrySpot != null && Number.isFinite(pos.entrySpot)) payload.entrySpot = pos.entrySpot;
   if (pos.directionNote != null) payload.directionNote = clampStr(pos.directionNote, 400);
   if (pos.entryLogic != null) payload.entryLogic = clampStr(pos.entryLogic, 500);
+  if (pos.rawEntryPrice != null && Number.isFinite(pos.rawEntryPrice)) payload.rawEntryPrice = pos.rawEntryPrice;
+  if (pos.entrySlippagePct != null && Number.isFinite(pos.entrySlippagePct)) payload.entrySlippagePct = pos.entrySlippagePct;
+  if (pos.entrySlippageAmt != null && Number.isFinite(pos.entrySlippageAmt)) payload.entrySlippageAmt = pos.entrySlippageAmt;
   if (isCreate) payload.createdAt = serverTimestamp();
 
   return payload;
@@ -164,6 +174,12 @@ function sanitizeTradeForCloud(uid: string, trade: UnifiedPaperTrade): Record<st
   if (trade.entryLogic != null) payload.entryLogic = clampStr(trade.entryLogic, 500);
   if (trade.exitLogic != null) payload.exitLogic = clampStr(trade.exitLogic, 500);
   if (trade.guardrailNote != null) payload.guardrailNote = clampStr(trade.guardrailNote, 400);
+  if (trade.rawEntryPrice != null && Number.isFinite(trade.rawEntryPrice)) payload.rawEntryPrice = trade.rawEntryPrice;
+  if (trade.entrySlippagePct != null && Number.isFinite(trade.entrySlippagePct)) payload.entrySlippagePct = trade.entrySlippagePct;
+  if (trade.entrySlippageAmt != null && Number.isFinite(trade.entrySlippageAmt)) payload.entrySlippageAmt = trade.entrySlippageAmt;
+  if (trade.rawExitPrice != null && Number.isFinite(trade.rawExitPrice)) payload.rawExitPrice = trade.rawExitPrice;
+  if (trade.exitSlippagePct != null && Number.isFinite(trade.exitSlippagePct)) payload.exitSlippagePct = trade.exitSlippagePct;
+  if (trade.exitSlippageAmt != null && Number.isFinite(trade.exitSlippageAmt)) payload.exitSlippageAmt = trade.exitSlippageAmt;
 
   return payload;
 }
@@ -307,10 +323,11 @@ export async function loadCloudPaperExists(uid: string): Promise<boolean> {
 
 export async function seedCloudFromLocal(uid: string, account: PaperAccountData): Promise<void> {
   await syncAccountSummaryToCloud(uid, account, true);
-  for (const pos of account.positions.slice(0, 100)) {
+  // Upload ALL open positions and ALL closed trades (never truncate to first 100)
+  for (const pos of account.positions) {
     await upsertCloudPosition(uid, pos, true);
   }
-  for (const trade of account.trades.slice(0, 100)) {
+  for (const trade of account.trades) {
     await createCloudTrade(uid, trade);
   }
 }
@@ -360,8 +377,7 @@ export function subscribeCloudPaperState(
 
   const posQuery = query(
     collection(db, 'users', uid, 'positions'),
-    where('ownerId', '==', uid),
-    limit(100)
+    where('ownerId', '==', uid)
   );
   const unsubPos = onSnapshot(
     posQuery,
@@ -384,10 +400,10 @@ export function subscribeCloudPaperState(
     }
   );
 
+  // No artificial limit so cloud sync never drops historical trades
   const tradesQuery = query(
     collection(db, 'users', uid, 'trades'),
-    where('ownerId', '==', uid),
-    limit(200)
+    where('ownerId', '==', uid)
   );
   const unsubTrades = onSnapshot(
     tradesQuery,
@@ -420,10 +436,69 @@ export async function clearAllCloudTrades(uid: string): Promise<void> {
   const pathStr = `users/${uid}/trades`;
   try {
     const snap = await getDocs(
-      query(collection(db, 'users', uid, 'trades'), where('ownerId', '==', uid), limit(200))
+      query(collection(db, 'users', uid, 'trades'), where('ownerId', '==', uid))
     );
     await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, pathStr);
+  }
+}
+
+/**
+ * Acquires or renews an expiring cross-device scheduler lease in Firestore.
+ * Uses a transaction so two devices racing at the same second cannot both win.
+ */
+export async function acquireOrRenewSchedulerLease(
+  uid: string,
+  ownerToken: string,
+  ttlMs = SCHEDULER_LEASE_TTL_MS
+): Promise<SchedulerLeaseAcquireResult> {
+  const leaseRef = doc(db, 'users', uid, 'paper', 'schedulerLease');
+  const nowMs = Date.now();
+  const nextExpiry = nowMs + Math.max(15_000, ttlMs);
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(leaseRef);
+      if (snap.exists()) {
+        const d = snap.data() as { holder?: unknown; expiresAtMs?: unknown };
+        const holder = typeof d.holder === 'string' ? d.holder : null;
+        const expiresAtMs = Number(d.expiresAtMs) || 0;
+        if (holder && holder !== ownerToken && expiresAtMs > nowMs) {
+          return { acquired: false, holder, expiresAt: expiresAtMs };
+        }
+      }
+      tx.set(leaseRef, {
+        ownerId: uid,
+        holder: clampStr(ownerToken, 80),
+        expiresAtMs: nextExpiry,
+        updatedAt: serverTimestamp(),
+      });
+      return { acquired: true, holder: ownerToken, expiresAt: nextExpiry };
+    });
+  } catch {
+    // Fail open safely only when lease doc cannot be read? No: fail closed on active cross-device error would halt algo;
+    // return acquired: false so two devices don't double-trade during a transient network failure.
+    return { acquired: false, holder: null, expiresAt: null };
+  }
+}
+
+export async function releaseSchedulerLease(uid: string, ownerToken: string): Promise<void> {
+  const leaseRef = doc(db, 'users', uid, 'paper', 'schedulerLease');
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(leaseRef);
+      if (!snap.exists()) return;
+      const d = snap.data() as { holder?: unknown };
+      if (d.holder === ownerToken) {
+        tx.set(leaseRef, {
+          ownerId: uid,
+          holder: clampStr(ownerToken, 80),
+          expiresAtMs: 0,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
+  } catch {
+    // Lease naturally expires via expiresAtMs
   }
 }

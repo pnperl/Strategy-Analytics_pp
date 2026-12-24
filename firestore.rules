@@ -120,7 +120,9 @@ service cloud.firestore {
           'ownerId', 'id', 'symbol', 'contractSymbol', 'side', 'qty', 'lots', 'lotSize',
           'isOption', 'optionType', 'strike', 'expiryIso', 'dteAtEntry', 'entryPrice', 'entrySpot',
           'sl', 'target', 'openedAt', 'strategy', 'note', 'maxHoldMin', 'segment',
-          'directionNote', 'entryLogic', 'createdAt', 'updatedAt'
+          'directionNote', 'entryLogic',
+          'rawEntryPrice', 'entrySlippagePct', 'entrySlippageAmt',
+          'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.ownerId) &&
         data.ownerId == request.auth.uid &&
@@ -147,6 +149,9 @@ service cloud.firestore {
         isValidSegment(data.segment) &&
         optNullString(data, 'directionNote', 400) &&
         optNullString(data, 'entryLogic', 500) &&
+        optNum(data, 'rawEntryPrice') &&
+        optNum(data, 'entrySlippagePct') &&
+        optNum(data, 'entrySlippageAmt') &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -162,7 +167,10 @@ service cloud.firestore {
           'isOption', 'optionType', 'strike', 'entryPrice', 'exitPrice', 'entrySpot', 'exitSpot',
           'sl', 'target', 'grossPnl', 'charges', 'pnl', 'pnlPct', 'openedAt', 'closedAt',
           'strategy', 'reason', 'exitTrigger', 'segment', 'dteAtEntry',
-          'directionNote', 'entryLogic', 'exitLogic', 'guardrailNote', 'createdAt'
+          'directionNote', 'entryLogic', 'exitLogic', 'guardrailNote',
+          'rawEntryPrice', 'entrySlippagePct', 'entrySlippageAmt',
+          'rawExitPrice', 'exitSlippagePct', 'exitSlippageAmt',
+          'createdAt'
         ]) &&
         isValidId(data.ownerId) &&
         data.ownerId == request.auth.uid &&
@@ -197,7 +205,23 @@ service cloud.firestore {
         optNullString(data, 'entryLogic', 500) &&
         optNullString(data, 'exitLogic', 500) &&
         optNullString(data, 'guardrailNote', 400) &&
+        optNum(data, 'rawEntryPrice') &&
+        optNum(data, 'entrySlippagePct') &&
+        optNum(data, 'entrySlippageAmt') &&
+        optNum(data, 'rawExitPrice') &&
+        optNum(data, 'exitSlippagePct') &&
+        optNum(data, 'exitSlippageAmt') &&
         data.createdAt is timestamp;
+    }
+
+    function isValidSchedulerLease(data) {
+      return data.keys().hasAll(['ownerId', 'holder', 'expiresAtMs', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'holder', 'expiresAtMs', 'updatedAt']) &&
+        isValidId(data.ownerId) &&
+        data.ownerId == request.auth.uid &&
+        data.holder is string && data.holder.size() >= 1 && data.holder.size() <= 80 &&
+        data.expiresAtMs is number && data.expiresAtMs >= 0 &&
+        data.updatedAt is timestamp;
     }
 
     // ------------------------------------------------------------------
@@ -223,26 +247,37 @@ service cloud.firestore {
       allow delete: if false;
 
       match /paper/{docId} {
-        allow get: if isSignedIn() && isValidId(userId) && docId == 'account' && isOwner(userId);
+        allow get: if isSignedIn() && isValidId(userId) && (docId == 'account' || docId == 'schedulerLease') && isOwner(userId);
         allow list: if false;
         allow create: if isVerifiedUser() &&
           isValidId(userId) &&
-          docId == 'account' &&
           isOwner(userId) &&
-          isValidPaperAccount(incoming()) &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time &&
-          hasParentUser(userId);
+          hasParentUser(userId) &&
+          (
+            (docId == 'account' &&
+              isValidPaperAccount(incoming()) &&
+              incoming().createdAt == request.time &&
+              incoming().updatedAt == request.time) ||
+            (docId == 'schedulerLease' &&
+              isValidSchedulerLease(incoming()) &&
+              incoming().updatedAt == request.time)
+          );
         allow update: if isVerifiedUser() &&
           isValidId(userId) &&
-          docId == 'account' &&
           isOwner(userId) &&
-          isValidPaperAccount(incoming()) &&
-          incoming().ownerId == existing().ownerId &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['initialCapital', 'cash', 'algo', 'guardrailMemory', 'totalCyclesRun', 'lastCycleAt', 'nextCycleAt', 'updatedAt']) &&
-          hasParentUser(userId);
+          hasParentUser(userId) &&
+          (
+            (docId == 'account' &&
+              isValidPaperAccount(incoming()) &&
+              incoming().ownerId == existing().ownerId &&
+              incoming().createdAt == existing().createdAt &&
+              incoming().updatedAt == request.time &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['initialCapital', 'cash', 'algo', 'guardrailMemory', 'totalCyclesRun', 'lastCycleAt', 'nextCycleAt', 'updatedAt'])) ||
+            (docId == 'schedulerLease' &&
+              isValidSchedulerLease(incoming()) &&
+              incoming().ownerId == existing().ownerId &&
+              incoming().updatedAt == request.time)
+          );
         allow delete: if false;
       }
 

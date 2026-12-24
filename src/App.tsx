@@ -57,6 +57,7 @@ function AlgoSchedulerMount() {
   const sched = useAlgoScheduler({
     account: paper.account,
     rulesLoaded: paper.rulesLoaded,
+    cloudUid: paper.cloudSync.uid,
     equity: paper.metrics.equity,
     soundSettings: paper.soundSettings,
     updateLiveOptionPrice: paper.updateLiveOptionPrice,
@@ -925,7 +926,7 @@ export default function App() {
             <div className="p-3 m-2 rounded-lg bg-[#0f1623] border border-[#23314c] text-[11px] text-slate-400 space-y-1">
               <div className="text-slate-200 font-semibold">Live Data Feeds</div>
               <p className="leading-snug">
-                Yahoo Finance bridge active. Oracle Cloud (<span className="font-mono-num text-slate-300">140.245.0.246</span>) ready.
+                Yahoo Finance bridge active. Custom broker bridge ready.
               </p>
               <button
                 type="button"

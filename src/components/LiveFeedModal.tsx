@@ -285,7 +285,7 @@ export function LiveFeedModal({
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="http://140.245.0.246:8080/latest_ticks.json"
+              placeholder="https://your-feed-host.example/latest_ticks.json"
               className="flex-1 bg-slate-50 dark:bg-[#0f1623] border border-slate-300 dark:border-[#23314c] rounded-lg px-3 py-2 text-xs font-mono-num text-slate-900 dark:text-slate-100"
             />
             <input

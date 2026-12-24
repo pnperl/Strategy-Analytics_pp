@@ -474,10 +474,10 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
             Sign out
           </button>
         </div>
-      ) : serverSafetyStatus.isTemporary ? (
+      ) : serverSafetyStatus.isTemporary && serverSafetyStatus.storageWarning ? (
         <div className="rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
           <span>
-            Storage is temporary: paper positions and stops will be lost on restart
+            {serverSafetyStatus.storageWarning}
             {cloudSync.error ? ` — ${cloudSync.error}` : ''}
           </span>
           <button
@@ -490,6 +490,11 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
           </button>
         </div>
       ) : null}
+      {serverSafetyStatus.storageMode === 'database' && serverSafetyStatus.storageWarning && (
+        <div className="rounded-lg border border-rose-500/60 bg-rose-600/15 px-4 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+          Database warning: {serverSafetyStatus.storageWarning}
+        </div>
+      )}
       {serverSafetyStatus.missingBracketIds.length > 0 && (
         <div className="rounded-lg border border-rose-500/50 bg-rose-500/10 px-4 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
           Post-restart reconciliation: {serverSafetyStatus.missingBracketIds.length} open position(s) have no saved server bracket. Review and set SL/Target immediately.
@@ -719,6 +724,20 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                 <div>
                   <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1">Max Hold (min)</label>
                   <input type="number" min={15} max={360} value={account.algo.maxHoldMinutes} onChange={(e) => updateAlgo('maxHoldMinutes', Math.max(15, Math.min(360, Number(e.target.value) || 90)))} className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num" />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-1" title="Assumed adverse slippage applied on both paper market entry and exit">
+                    Slippage % / side <span className="text-[10px] text-amber-600 dark:text-amber-400">(assumed)</span>
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={5}
+                    step={0.05}
+                    value={account.algo.slippagePctPerSide ?? 0.5}
+                    onChange={(e) => updateAlgo('slippagePctPerSide', Math.max(0, Math.min(5, Number(e.target.value) || 0)))}
+                    className="w-full h-8 px-2 rounded border border-slate-300 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] font-mono-num"
+                  />
                 </div>
                 {account.algo.mode === 'equity' && (
                   <div>
@@ -968,6 +987,11 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                   title={chargeMeta.sources.map((s) => `${s.label} (${s.effectiveFrom})`).join(' · ')}
                 >
                   Schedule: {estChargeBreakdown.scheduleLabel} · Rates as of {chargeMeta.asOfDate} (Union Budget 2026 / SEBI / BSE / MCX circulars)
+                  {orderType === 'MARKET' && (
+                    <span className="ml-1 text-amber-600 dark:text-amber-400">
+                      · Slippage: {account.algo.slippagePctPerSide ?? 0.5}%/side (assumption)
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -1218,7 +1242,7 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                         <li>Trend Bull/Bear ±26 (else Day ±0.25%: ±10)</li>
                         <li>3h move ≥ ±0.25%: ±10 · EMA gap ±0.05%: ±14</li>
                         <li>Net PE−CE OI chg &gt; max(1k, 1.5% totOI): ±18</li>
-                        <li>PCR ≥1.12 / ≤0.85: ±18 (INDEX) / ±12 (MCX)</li>
+                        <li>Chain bias: BULL if PCR ≥1.12 or (≥1.02 &amp; net OI&gt;0); BEAR if ≤0.85 or (≤0.96 &amp; net OI&lt;0); else NEUTRAL</li>
                         <li>Bias: ≥+20 BULL, ≤−20 BEAR, else NEUTRAL</li>
                         <li>Conf = clamp(35, 92, round(45 + |score|×0.6))</li>
                       </ul>
@@ -1333,12 +1357,16 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                                   <>
                                     <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 font-mono-num text-[10.5px]">
                                       <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
-                                        <div className="text-[9.5px] font-sans text-slate-500">Trend / Day</div>
+                                        <div className="text-[9.5px] font-sans text-slate-500">
+                                          Trend / Day{(d.isProxyCandles || String(c.symbol).toUpperCase().startsWith('MCX_')) ? ' (proxy candles)' : ''}
+                                        </div>
                                         <div className="font-semibold">{d.trend ?? '–'} {d.isStrongTrend ? '(Strong)' : ''}</div>
                                         <div className="text-[10px] text-slate-500">Day {d.dayPct != null ? `${d.dayPct >= 0 ? '+' : ''}${d.dayPct}%` : '–'} · 3h {d.move3hPct != null ? `${d.move3hPct >= 0 ? '+' : ''}${d.move3hPct}%` : '–'}</div>
                                       </div>
                                       <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
-                                        <div className="text-[9.5px] font-sans text-slate-500">EMAs / RSI (15m)</div>
+                                        <div className="text-[9.5px] font-sans text-slate-500">
+                                          EMAs / RSI (15m{(d.isProxyCandles || String(c.symbol).toUpperCase().startsWith('MCX_')) ? ' proxy candles' : ''})
+                                        </div>
                                         <div className="font-semibold">Gap {d.emaGapPct != null ? `${d.emaGapPct >= 0 ? '+' : ''}${d.emaGapPct}%` : '–'}</div>
                                         <div className="text-[10px] text-slate-500">E9 {d.ema9 ?? '–'} · E21 {d.ema21 ?? '–'} · RSI {d.rsi14 ?? '–'} ({d.candle15mCount ?? 0}b)</div>
                                       </div>
@@ -1353,7 +1381,9 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                                         <div className="text-[10px] text-slate-500">Net Δ {d.netPutCallOiChg != null ? Math.round(d.netPutCallOiChg).toLocaleString('en-IN') : '–'}</div>
                                       </div>
                                       <div className="rounded bg-white dark:bg-[#131c2e] border border-slate-200 dark:border-[#23314c] p-1.5">
-                                        <div className="text-[9.5px] font-sans text-slate-500">S&amp;R Levels</div>
+                                        <div className="text-[9.5px] font-sans text-slate-500">
+                                          S&amp;R Levels{(d.isProxyCandles || String(c.symbol).toUpperCase().startsWith('MCX_')) ? ' (proxy candles)' : ''}
+                                        </div>
                                         <div className="font-semibold">S1 {d.s1 ?? '–'} ({d.s1DistPct != null ? `${d.s1DistPct.toFixed(2)}%` : '–'})</div>
                                         <div className="text-[10px] text-slate-500">R1 {d.r1 ?? '–'} ({d.r1DistPct != null ? `${d.r1DistPct.toFixed(2)}%` : '–'})</div>
                                       </div>

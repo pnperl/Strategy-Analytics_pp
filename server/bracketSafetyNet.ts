@@ -137,8 +137,11 @@ async function saveSnapshot(): Promise<void> {
       users,
       lastCheckAt,
     });
-  } catch {
-    // ignore storage errors while keeping safety loop alive
+  } catch (err) {
+    console.warn(
+      '[TradeDesk SafetyNet] Failed to persist brackets:',
+      err instanceof Error ? err.message : String(err)
+    );
   }
 }
 

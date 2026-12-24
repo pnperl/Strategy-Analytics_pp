@@ -305,9 +305,9 @@ export function computeChainMetrics(chain: NormalizedOptionChain): AlgoChainMetr
     chain.rows.reduce((s, r) => s + ((r.pe.oiChg || 0) - (r.ce.oiChg || 0)), 0);
   const pcr = totalCeOi > 0 ? Number((totalPeOi / totalCeOi).toFixed(2)) : chain.pcr || 1;
   const bias: 'BULL' | 'BEAR' | 'NEUTRAL' =
-    pcr >= 1.12 || netPutCallOiChg > Math.max(500, (totalCeOi + totalPeOi) * 0.02)
+    pcr >= 1.12 || (pcr >= 1.02 && netPutCallOiChg > 0)
       ? 'BULL'
-      : pcr <= 0.85 || netPutCallOiChg < -Math.max(500, (totalCeOi + totalPeOi) * 0.02)
+      : pcr <= 0.85 || (pcr <= 0.96 && netPutCallOiChg < 0)
         ? 'BEAR'
         : 'NEUTRAL';
 
@@ -1346,16 +1346,20 @@ export async function evaluateAlgoSymbol(req: AlgoEvaluateRequest): Promise<Algo
       targetPct: cfg.targetPct,
       sourceLabel: chain.sourceLabel,
       synthetic: isEstimateOrSynthetic,
+      isProxyCandles: spec.marketGroup === 'MCX',
       marketSummary: extra?.marketSummary,
       thresholds: segThresholds,
       logicSummary: [
         `Session (${session.istTimeStr} IST): ${session.label} — ${session.detail}`,
-        `Trend Rule (${segThresholds.segmentKey}): ${trendRuleMatched}`,
+        `Trend Rule (${segThresholds.segmentKey}${spec.marketGroup === 'MCX' ? ' · proxy candles' : ''}): ${trendRuleMatched}`,
         `Score & Bias: ${direction.score >= 0 ? '+' : ''}${direction.score} (≥+20 BULL, ≤-20 BEAR) → ${direction.bias}`,
         `Confidence Formula: clamp(35, 92, round(45 + |${direction.score}| × 0.6)) = round(${rawConf.toFixed(1)}) = ${direction.confidencePct}% (min ${cfg.minConfidencePct}%)`,
         `OI Flow: Net PE−CE OI Chg ${formatCompactCount(metrics.netPutCallOiChg)} (score ±${formatCompactCount(scoreOiThresh)} = 1.5%, gate ±${formatCompactCount(gateOiThresh)} = 2.0%)`,
-        `PCR: ${metrics.pcr.toFixed(2)} (≥1.12 adds +${segThresholds.pcrWeight}, ≤0.85 adds −${segThresholds.pcrWeight}, neutral in between)`,
+        `PCR: ${metrics.pcr.toFixed(2)} (chain bias: BULL ≥1.12 or ≥1.02 & net>0; BEAR ≤0.85 or ≤0.96 & net<0; else NEUTRAL)`,
         `DTE Limits (${chain.dteDays}d): ${isLowDte ? 'Low-DTE (≤1.5d)' : 'Normal (>1.5d)'} · SL ${ALGO_SL_FLOOR_PCT}%–${effectiveSlCap}% · Target ${cfg.targetPct}% · Max Hold ${effectiveMaxHoldMinutes}m · Δ target ~${isLowDte ? '0.63' : '0.56'}`,
+        ...(spec.marketGroup === 'MCX'
+          ? ['MCX note: Trend, RSI and S&R are computed from rescaled Yahoo futures proxy candles.']
+          : []),
       ],
       ...extra,
     };

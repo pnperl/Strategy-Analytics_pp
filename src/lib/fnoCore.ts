@@ -1044,6 +1044,7 @@ export interface OptionLeg {
   volume: number;
   bid: number;
   ask: number;
+  bidAskEstimated?: boolean;
   iv: number; // %
   delta: number;
   gamma: number;
@@ -2213,6 +2214,7 @@ export interface AlgoCycleDetails {
   targetPct?: number;
   sourceLabel?: string;
   synthetic?: boolean;
+  isProxyCandles?: boolean;
   marketSummary?: string;
   thresholds?: AlgoSegmentThresholds;
   logicSummary?: string[];
