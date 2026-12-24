@@ -40,6 +40,7 @@ import {
   parseParquetBuffer,
   signInForDriveAccess,
   signOutDriveUser,
+  validateVaultFileRef,
 } from '../lib/googleDrivePicker';
 
 const TIPS = {
@@ -340,11 +341,20 @@ export const GoldenGooseView: React.FC = () => {
         setDriveBusy(false);
         return;
       }
+      const check = validateVaultFileRef(picked.fileName, picked.sizeBytes);
+      if (!check.ok) {
+        setDriveError(check.error);
+        setDriveBusy(false);
+        return;
+      }
       await persistConfig(
         { driveParquet: picked },
         `Saved Drive path to config/golden-goose.json: ${picked.drivePath}`
       );
-      const { buffer } = await downloadDriveFileBytes(picked.fileId, token);
+      const { buffer } = await downloadDriveFileBytes(picked.fileId, token, {
+        fileName: picked.fileName,
+        sizeBytes: picked.sizeBytes,
+      });
       await ingestVaultBytes(picked.fileName, buffer, `Google Drive (${picked.drivePath})`);
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -361,6 +371,11 @@ export const GoldenGooseView: React.FC = () => {
     const ref = config?.driveParquet;
     if (!ref) return;
     setDriveError(null);
+    const check = validateVaultFileRef(ref.fileName, ref.sizeBytes);
+    if (!check.ok) {
+      setDriveError(check.error);
+      return;
+    }
     setDriveBusy(true);
     try {
       let token = getCachedDriveToken();
@@ -370,7 +385,10 @@ export const GoldenGooseView: React.FC = () => {
         setHasDriveToken(true);
         token = res.accessToken;
       }
-      const { buffer } = await downloadDriveFileBytes(ref.fileId, token);
+      const { buffer } = await downloadDriveFileBytes(ref.fileId, token, {
+        fileName: ref.fileName,
+        sizeBytes: ref.sizeBytes,
+      });
       await ingestVaultBytes(ref.fileName, buffer, `Google Drive (${ref.drivePath})`);
     } catch (err) {
       const status = (err as { status?: number })?.status;
@@ -387,6 +405,11 @@ export const GoldenGooseView: React.FC = () => {
       e.target.value = '';
       if (!file) return;
       setDriveError(null);
+      const check = validateVaultFileRef(file.name, file.size);
+      if (!check.ok) {
+        setDriveError(check.error);
+        return;
+      }
       setDriveBusy(true);
       try {
         const buf = await file.arrayBuffer();
@@ -798,12 +821,12 @@ export const GoldenGooseView: React.FC = () => {
               )}
             </div>
             {config?.driveParquet ? (
-              <div className="font-mono-num text-slate-600 dark:text-slate-300 break-all">
-                {config.driveParquet.drivePath}
-                <span className="ml-2 text-[10px] text-slate-400">
+              <div className="font-mono-num text-slate-600 dark:text-slate-300 break-all space-y-0.5">
+                <div>{config.driveParquet.drivePath}</div>
+                <div className="text-[10px] text-slate-400">
                   ID: {config.driveParquet.fileId}
                   {config.driveParquet.sizeBytes ? ` · ${fmtBytes(config.driveParquet.sizeBytes)}` : ''}
-                </span>
+                </div>
               </div>
             ) : (
               <div className="text-slate-500">No Google Drive Parquet file saved yet. Click “Pick Parquet from Google Drive” to select one.</div>

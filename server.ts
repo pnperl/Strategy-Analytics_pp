@@ -556,6 +556,7 @@ app.use(express.json({ limit: '64kb' }));
 const authRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, name: 'auth session' });
 const aiRateLimit = createRateLimiter({ windowMs: 60_000, max: 20, name: 'AI advisor' });
 const paperRateLimit = createRateLimiter({ windowMs: 60_000, max: 60, name: 'paper trading' });
+const goldenGooseRateLimit = createRateLimiter({ windowMs: 60_000, max: 30, name: 'Golden Goose market data' });
 const adminRateLimit = createRateLimiter({ windowMs: 60_000, max: 15, name: 'admin config' });
 
 app.get('/api/auth/status', authRateLimit, handleAuthStatus);
@@ -1768,7 +1769,7 @@ app.post('/api/golden-goose/config', paperRateLimit, requireAuth, (req: Request,
   });
 });
 
-app.get('/api/golden-goose/market-data', paperRateLimit, async (req: Request, res: Response) => {
+app.get('/api/golden-goose/market-data', goldenGooseRateLimit, async (req: Request, res: Response) => {
   const symbol = typeof req.query.symbol === 'string' ? req.query.symbol : '^NSEI';
   const range = typeof req.query.range === 'string' ? req.query.range : '5y';
   const forceFresh = req.query.force === '1' || req.query.force === 'true';

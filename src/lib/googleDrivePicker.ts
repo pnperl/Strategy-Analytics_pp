@@ -240,10 +240,53 @@ export async function openDriveParquetPicker(accessToken: string): Promise<Drive
   };
 }
 
+export const MAX_BROWSER_VAULT_BYTES = 150 * 1024 * 1024; // 150 MB safe browser memory cap
+
+export function validateVaultFileRef(
+  fileName: string,
+  sizeBytes?: number | null
+): { ok: true } | { ok: false; error: string } {
+  const lower = String(fileName || '').trim().toLowerCase();
+  const isSqlite = lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.sqlite3');
+  const isSupported =
+    lower.endsWith('.parquet') || lower.endsWith('.pq') || lower.endsWith('.csv') || lower.endsWith('.json');
+  const sizeMb =
+    typeof sizeBytes === 'number' && Number.isFinite(sizeBytes) && sizeBytes > 0
+      ? (sizeBytes / (1024 * 1024)).toFixed(1)
+      : null;
+
+  if (isSqlite) {
+    return {
+      ok: false,
+      error: `${fileName}${sizeMb ? ` (${sizeMb} MB)` : ''} is a SQLite database (.db), which cannot be loaded directly in the browser. Export the symbol/date slice you need (e.g. NIFTY/BANKNIFTY) as a .parquet, .csv, or .json file (≤ 150 MB) and select that file instead.`,
+    };
+  }
+  if (!isSupported) {
+    return {
+      ok: false,
+      error: `Unsupported file format (${fileName}). Please select a .parquet, .csv, or .json file (≤ 150 MB).`,
+    };
+  }
+  if (typeof sizeBytes === 'number' && Number.isFinite(sizeBytes) && sizeBytes > MAX_BROWSER_VAULT_BYTES) {
+    return {
+      ok: false,
+      error: `${fileName} is ${sizeMb} MB, which exceeds the 150 MB browser limit. Export a smaller symbol/date slice (.parquet or .csv) and select that file instead.`,
+    };
+  }
+  return { ok: true };
+}
+
 export async function downloadDriveFileBytes(
   fileId: string,
-  accessToken: string
+  accessToken: string,
+  options?: { fileName?: string; sizeBytes?: number | null }
 ): Promise<{ buffer: ArrayBuffer; status: number }> {
+  if (options?.fileName) {
+    const check = validateVaultFileRef(options.fileName, options.sizeBytes);
+    if (!check.ok) {
+      throw new Error(check.error);
+    }
+  }
   const resp = await fetch(
     `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
     { headers: { Authorization: `Bearer ${accessToken}` } }
@@ -255,7 +298,34 @@ export async function downloadDriveFileBytes(
     throw err;
   }
   if (!resp.ok) {
-    throw new Error(`Failed to download Drive file (HTTP ${resp.status}).`);
+    let detail = '';
+    try {
+      const json = (await resp.json()) as {
+        error?: { message?: string; errors?: Array<{ reason?: string; message?: string }> };
+      };
+      detail = json?.error?.message || json?.error?.errors?.[0]?.message || '';
+      const reason = json?.error?.errors?.[0]?.reason || '';
+      if (resp.status === 403 && reason === 'insufficientFilePermissions') {
+        detail = 'This file is not granted to the current session. Re-select it via Google Picker to allow access.';
+      }
+    } catch {
+      // ignore non-JSON error bodies
+    }
+    const hint =
+      resp.status === 403 && !detail
+        ? ' Check that you re-picked the file in this session and that Google Drive API access is allowed for your account.'
+        : '';
+    const err = new Error(
+      `Failed to download Drive file (HTTP ${resp.status})${detail ? `: ${detail}` : '.'}${hint}`
+    );
+    (err as { status?: number }).status = resp.status;
+    throw err;
+  }
+  const contentLen = Number(resp.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > MAX_BROWSER_VAULT_BYTES) {
+    throw new Error(
+      `Drive file is ${(contentLen / (1024 * 1024)).toFixed(1)} MB, which exceeds the 150 MB browser limit. Export a smaller .parquet or .csv slice first.`
+    );
   }
   return { buffer: await resp.arrayBuffer(), status: resp.status };
 }

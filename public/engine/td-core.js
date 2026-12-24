@@ -2750,32 +2750,115 @@
         }
       }
 
-      // 5) High-contrast pattern banner placed cleanly in right/top-safe area BELOW legend
+      // 5) High-contrast pattern banner placed in clearest space AWAY from candles & legend
       const statusTxt = p.status === 'breakout' ? 'BREAKOUT' : 'FORMING';
-      const txt = p.type.toUpperCase() + '  ·  ' + statusTxt + '  ·  ' + p.confidence + '%';
+      const txt = p.type.toUpperCase() + ' · ' + statusTxt + ' · ' + p.confidence + '%';
       g.font = 'bold 10.5px "Plus Jakarta Sans", sans-serif';
-      const bw = g.measureText(txt).width + 18;
+      const maxBw = Math.max(80, layout.plotW - 14);
       const bh = 20;
-      const topVal = (p.lines && p.lines.length) ? Math.max(...p.lines.map((l) => Math.max(l.v0, l.v1))) : (p.breakout || layout.hi);
-      const preferredX = Math.max(layout.x0 + 8, Math.min(layout.x1 - bw - 8, X(Math.max(st.i0, p.i0))));
-      const tryCoords = [
-        [layout.x1 - bw - 10, layout.safeTop + idx * 24],
-        [preferredX, Math.max(layout.safeTop, Math.min(Y(topVal) - 42, pn.y1 - bh - 8))],
-        [layout.x0 + 10, layout.safeTop + idx * 24],
-        [preferredX, pn.y1 - bh - 10 - idx * 24],
+      let labelTxt = txt;
+      let bw = g.measureText(labelTxt).width + 18;
+      if (bw > maxBw) {
+        labelTxt = p.type.toUpperCase() + ' · ' + p.confidence + '%';
+        bw = Math.min(maxBw, g.measureText(labelTxt).width + 18);
+      }
+
+      const patI0 = Math.max(st.i0, p.i0 !== undefined ? p.i0 : st.i0);
+      const patI1 = Math.min(st.i1, p.i1 !== undefined ? p.i1 : st.i1);
+      let patHigh = -Infinity;
+      let patLow = Infinity;
+      for (let i = patI0; i <= patI1; i++) {
+        if (st.s.h[i] > patHigh) patHigh = st.s.h[i];
+        if (st.s.l[i] < patLow) patLow = st.s.l[i];
+      }
+      for (const L of (p.lines || [])) {
+        if (isFinite(L.v0)) { patHigh = Math.max(patHigh, L.v0); patLow = Math.min(patLow, L.v0); }
+        if (isFinite(L.v1)) { patHigh = Math.max(patHigh, L.v1); patLow = Math.min(patLow, L.v1); }
+      }
+      if (isFinite(p.breakout)) { patHigh = Math.max(patHigh, p.breakout); patLow = Math.min(patLow, p.breakout); }
+      if (!isFinite(patHigh)) patHigh = layout.hi;
+      if (!isFinite(patLow)) patLow = layout.lo;
+
+      // Score pixel overlap between a candidate box and visible candle highs/lows
+      const candleOverlapScore = (bx, by, w, h) => {
+        const pad = 4;
+        const x0 = bx - pad, x1 = bx + w + pad;
+        const y0 = by - pad, y1 = by + h + pad;
+        let score = 0;
+        const halfW = Math.max(2, layout.bw * 0.5);
+        for (let i = st.i0; i <= st.i1; i++) {
+          const cx = X(i);
+          if (cx + halfW < x0 || cx - halfW > x1) continue;
+          const cy0 = Math.min(Y(st.s.h[i]), Y(st.s.l[i])) - 4;
+          const cy1 = Math.max(Y(st.s.h[i]), Y(st.s.l[i])) + 4;
+          const ox = Math.min(x1, cx + halfW) - Math.max(x0, cx - halfW);
+          const oy = Math.min(y1, cy1) - Math.max(y0, cy0);
+          if (ox > 0 && oy > 0) score += ox * oy;
+        }
+        return score;
+      };
+
+      const clampX = (x) => Math.max(layout.x0 + 6, Math.min(layout.x1 - bw - 6, x));
+      const clampY = (y) => Math.max(pn.y0 + 6, Math.min(pn.y1 - bh - 6, y));
+      const patMidX = clampX((X(patI0) + X(patI1)) * 0.5 - bw * 0.5);
+      const patLeftX = clampX(X(patI0));
+      const patRightX = clampX(X(patI1) - bw);
+      const aboveY = Y(patHigh) - bh - 12 - idx * 24;
+      const aboveHigherY = Y(patHigh) - bh - 28 - idx * 24;
+      const belowY = Y(patLow) + 12 + idx * 24;
+      const belowLowerY = Y(patLow) + 28 + idx * 24;
+
+      const rawCandidates = [
+        [patMidX, aboveY],
+        [patLeftX, aboveY],
+        [patRightX, aboveY],
+        [patMidX, aboveHigherY],
+        [layout.x0 + 8, layout.safeTop + idx * 24],
+        [layout.x1 - bw - 8, pn.y0 + 8 + idx * 24],
+        [layout.x1 - bw - 8, layout.safeTop + idx * 24],
+        [patMidX, belowY],
+        [patLeftX, belowY],
+        [patRightX, belowLowerY],
+        [layout.x0 + 8, pn.y1 - bh - 8 - idx * 24],
+        [layout.x1 - bw - 8, pn.y1 - bh - 8 - idx * 24],
       ];
-      for (const [bx, by] of tryCoords) {
-        if (by < pn.y0 + 6 || by + bh > pn.y1 - 4) continue;
-        if (tryPlaceBox(bx, by, bw, bh, 4)) {
-          roundRect(bx, by, bw, bh, 5, 'rgba(10,14,23,0.94)', col);
-          g.fillStyle = col;
-          g.beginPath(); g.arc(bx + 8, by + bh / 2, 3, 0, Math.PI * 2); g.fill();
-          g.fillStyle = '#f8fafc';
-          g.textAlign = 'left';
-          g.fillText(txt, bx + 15, by + 13.5);
+
+      let chosen = null;
+      let bestScore = Infinity;
+      const checkPlacedConflict = (bx, by) => {
+        const pad = 4;
+        const box = { x0: bx - pad, y0: by - pad, x1: bx + bw + pad, y1: by + bh + pad };
+        for (const b of placedBoxes) {
+          if (box.x0 < b.x1 && box.x1 > b.x0 && box.y0 < b.y1 && box.y1 > b.y0) return true;
+        }
+        return false;
+      };
+      for (const [rx, ry] of rawCandidates) {
+        const bx = clampX(rx);
+        const by = clampY(ry);
+        if (checkPlacedConflict(bx, by)) continue;
+        const score = candleOverlapScore(bx, by, bw, bh);
+        if (score === 0) {
+          chosen = [bx, by];
+          bestScore = 0;
           break;
         }
+        if (score < bestScore) {
+          bestScore = score;
+          chosen = [bx, by];
+        }
       }
+      if (!chosen) {
+        chosen = [clampX(layout.x0 + 8), clampY(layout.safeTop + idx * 24)];
+      }
+      const [bx, by] = chosen;
+      placedBoxes.push({ x0: bx - 4, y0: by - 4, x1: bx + bw + 4, y1: by + bh + 4 });
+      roundRect(bx, by, bw, bh, 5, 'rgba(10,14,23,0.94)', col);
+      g.fillStyle = col;
+      g.beginPath(); g.arc(bx + 8, by + bh / 2, 3, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#f8fafc';
+      g.textAlign = 'left';
+      g.fillText(labelTxt, bx + 15, by + 13.5);
     }
 
     function draw() {
@@ -3074,8 +3157,8 @@
       U.clear(legend).append(...rows);
     }
 
-    // ---------- interactions (pan X, drag Y-axis to squeeze/expand, zoom wheel) -----------------------
-    let ptr = { down: false, x: 0, y: 0, i0: 0, yScale: 1.28, mode: 'pan', id: null }, pinch = null, pointers = new Map(), moved = false;
+    // ---------- interactions (pan X & Y, drag Y-axis to squeeze/expand, zoom wheel) -----------------------
+    let ptr = { down: false, x: 0, y: 0, cx: 0, cy: 0, i0: 0, yScale: 1.28, yOffset: 0, mode: 'pan', id: null }, pinch = null, pointers = new Map(), moved = false;
     function schedule() { if (raf) return; raf = requestAnimationFrame(() => { raf = 0; draw(); }); }
     function clampRange() { const n = st.s ? st.s.n : 1; const vis = Math.max(10, Math.min(n, st.i1 - st.i0 + 1)); st.i0 = Math.max(0, Math.min(n - vis, st.i0)); st.i1 = st.i0 + vis - 1; }
     function zoomAt(x, factor) {
@@ -3084,64 +3167,111 @@
       const frac = (center - st.i0) / vis;
       st.i0 = Math.round(center - frac * nv); st.i1 = st.i0 + nv - 1; clampRange(); schedule();
     }
+    function localPoint(e) {
+      const r = cv.getBoundingClientRect();
+      return { x: e.clientX - r.left, y: e.clientY - r.top };
+    }
     cv.addEventListener('wheel', (e) => {
       e.preventDefault();
       if (!st.s || !layout) return;
+      const pt = localPoint(e);
       // Wheel over right Y-axis squeezes/expands Y-axis!
-      if (e.offsetX >= layout.x1) {
+      if (pt.x >= layout.x1) {
         st.yScale = Math.max(0.45, Math.min(4.0, (st.yScale || 1.28) * (e.deltaY > 0 ? 1.12 : 1 / 1.12)));
         schedule();
         return;
       }
-      zoomAt(e.offsetX, e.deltaY > 0 ? 1.12 : 1 / 1.12);
+      zoomAt(pt.x, e.deltaY > 0 ? 1.12 : 1 / 1.12);
     }, { passive: false });
     cv.addEventListener('pointerdown', (e) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const pt = localPoint(e);
       try { cv.setPointerCapture(e.pointerId); } catch (_) {}
-      pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+      pointers.set(e.pointerId, { x: pt.x, y: pt.y });
       if (pointers.size === 2) { const [a, b] = [...pointers.values()]; pinch = { d: Math.abs(a.x - b.x), vis: st.i1 - st.i0 + 1 }; return; }
-      const onYAxis = layout && e.offsetX >= layout.x1;
-      ptr = { down: true, x: e.offsetX, y: e.offsetY, i0: st.i0, yScale: st.yScale || 1.28, mode: onYAxis ? 'yscale' : 'pan', id: e.pointerId };
+      const onYAxis = layout && pt.x >= layout.x1;
+      ptr = {
+        down: true,
+        x: pt.x,
+        y: pt.y,
+        cx: e.clientX,
+        cy: e.clientY,
+        i0: st.i0,
+        yScale: st.yScale || 1.28,
+        yOffset: st.yOffset || 0,
+        mode: onYAxis ? 'yscale' : 'pan',
+        id: e.pointerId,
+      };
       moved = false;
       if (!onYAxis && st.tool !== 'cursor' && st.s && layout) {
-        const i = Math.max(st.i0, Math.min(st.i1, iAt(e.offsetX))), p = priceAt(e.offsetY);
+        const i = Math.max(st.i0, Math.min(st.i1, iAt(pt.x))), p = priceAt(pt.y);
         if (st.tool === 'hline') { st.drawings.push({ type: 'hline', p }); saveDrawings(); st.tool = 'cursor'; toolsRender(); schedule(); }
         else if (st.tool === 'erase') { eraseAt(i, p); }
         else { st.draft = { type: st.tool, i0: i, p0: p, i1: i, p1: p }; }
+      } else if (!onYAxis && st.tool === 'cursor') {
+        cv.style.cursor = 'grabbing';
       }
     });
     cv.addEventListener('pointermove', (e) => {
       if (!layout) return;
-      if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: e.offsetX, y: e.offsetY });
+      const pt = localPoint(e);
+      if (pointers.has(e.pointerId)) pointers.set(e.pointerId, { x: pt.x, y: pt.y });
       if (!ptr.down) {
-        cv.style.cursor = e.offsetX >= layout.x1 ? 'ns-resize' : (st.tool === 'cursor' ? 'crosshair' : 'cell');
+        cv.style.cursor = pt.x >= layout.x1 ? 'ns-resize' : (st.tool === 'cursor' ? 'crosshair' : 'cell');
       }
       if (pinch && pointers.size === 2) { const [a, b] = [...pointers.values()]; const d = Math.abs(a.x - b.x); if (d > 10) { const vis = Math.max(10, Math.min(st.s.n, Math.round(pinch.vis * pinch.d / d))); st.i0 = Math.round((st.i0 + st.i1) / 2 - vis / 2); st.i1 = st.i0 + vis - 1; clampRange(); schedule(); } return; }
-      if (ptr.down && st.s) {
+      if (ptr.down && e.pointerId === ptr.id && st.s) {
         if (ptr.mode === 'yscale') {
-          const dy = e.offsetY - ptr.y;
+          const dy = e.clientY - ptr.cy;
           // Drag down compresses/squeezes candles; drag up expands candles
           st.yScale = Math.max(0.45, Math.min(4.0, ptr.yScale * Math.exp(dy * 0.008)));
           moved = true;
           schedule();
           return;
         }
-        const dx = e.offsetX - ptr.x;
-        if (Math.abs(dx) > 4) moved = true;
-        if (st.draft) { st.draft.i1 = Math.max(st.draft.i0, Math.min(st.i1, iAt(e.offsetX))); st.draft.p1 = priceAt(e.offsetY); schedule(); return; }
-        const shift = Math.round(-dx / layout.bw);
-        const vis = st.i1 - st.i0 + 1; st.i0 = ptr.i0 + shift; st.i1 = st.i0 + vis - 1; clampRange(); schedule();
-      } else if (st.s && e.pointerType === 'mouse' && e.offsetX < layout.x1) {
-        st.hover = Math.max(st.i0, Math.min(st.i1, iAt(e.offsetX))); schedule(); showTip(e.offsetX, e.offsetY);
-      } else if (e.offsetX >= layout.x1) {
+        const dx = e.clientX - ptr.cx;
+        const dy = e.clientY - ptr.cy;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+        if (st.draft) { st.draft.i1 = Math.max(st.draft.i0, Math.min(st.i1, iAt(pt.x))); st.draft.p1 = priceAt(pt.y); schedule(); return; }
+        if (moved) {
+          tip.style.display = 'none';
+          cv.style.cursor = 'grabbing';
+        }
+        const bw = Math.max(0.5, layout.bw || 1);
+        const shift = Math.round(-dx / bw);
+        const vis = st.i1 - st.i0 + 1;
+        st.i0 = ptr.i0 + shift;
+        st.i1 = st.i0 + vis - 1;
+        clampRange();
+        const pnH = Math.max(100, (layout.panes[0].y1 - layout.panes[0].y0) || 300);
+        st.yOffset = Math.max(-0.85, Math.min(0.85, ptr.yOffset + dy / pnH));
+        schedule();
+      } else if (st.s && e.pointerType === 'mouse' && pt.x < layout.x1) {
+        st.hover = Math.max(st.i0, Math.min(st.i1, iAt(pt.x))); schedule(); showTip(pt.x, pt.y);
+      } else if (pt.x >= layout.x1) {
         st.hover = null; tip.style.display = 'none';
       }
     });
-    cv.addEventListener('pointerup', (e) => {
+    const endPointer = (e) => {
       pointers.delete(e.pointerId); if (pointers.size < 2) pinch = null;
-      if (st.draft) { const d = st.draft; if (d.type === 'rect' || d.i1 !== d.i0 || d.p1 !== d.p0) { st.drawings.push(d); saveDrawings(); } st.draft = null; st.tool = 'cursor'; toolsRender(); schedule(); }
-      if (ptr.down && !moved && e.pointerType !== 'mouse' && layout && ptr.mode !== 'yscale') { st.hover = st.hover === Math.max(st.i0, Math.min(st.i1, iAt(e.offsetX))) ? null : Math.max(st.i0, Math.min(st.i1, iAt(e.offsetX))); schedule(); if (st.hover !== null) showTip(e.offsetX, e.offsetY); else tip.style.display = 'none'; }
-      ptr.down = false;
-    });
+      if (ptr.down && e.pointerId === ptr.id) {
+        if (st.draft) { const d = st.draft; if (d.type === 'rect' || d.i1 !== d.i0 || d.p1 !== d.p0) { st.drawings.push(d); saveDrawings(); } st.draft = null; st.tool = 'cursor'; toolsRender(); schedule(); }
+        if (!moved && e.pointerType !== 'mouse' && layout && ptr.mode !== 'yscale') {
+          const pt = localPoint(e);
+          st.hover = st.hover === Math.max(st.i0, Math.min(st.i1, iAt(pt.x))) ? null : Math.max(st.i0, Math.min(st.i1, iAt(pt.x)));
+          schedule();
+          if (st.hover !== null) showTip(pt.x, pt.y); else tip.style.display = 'none';
+        }
+        ptr.down = false;
+        ptr.id = null;
+        if (layout) {
+          const pt = localPoint(e);
+          cv.style.cursor = pt.x >= layout.x1 ? 'ns-resize' : (st.tool === 'cursor' ? 'crosshair' : 'cell');
+        }
+      }
+    };
+    cv.addEventListener('pointerup', endPointer);
+    cv.addEventListener('pointercancel', endPointer);
     cv.addEventListener('pointerleave', () => { if (!ptr.down) { st.hover = null; tip.style.display = 'none'; schedule(); } });
     cv.addEventListener('dblclick', (e) => {
       if (layout && e.offsetX >= layout.x1) { st.yScale = 1.28; st.yOffset = 0; schedule(); return; }
