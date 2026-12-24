@@ -7,6 +7,16 @@ import type {
   PeriodPnlBar,
   VaultOptionBar,
 } from './goldenGooseTypes';
+import {
+  checkBacktestRuleCompleteness,
+  computeLastWeekdayWithHolidayShift,
+  computeRulesVersionHash,
+  getActiveRulesStore,
+  inferExchangeForInstrument,
+  rulesAsOf,
+  type MarketRulesStore,
+  type ReliedOnRuleNotice,
+} from './rulesResolver';
 
 // ============================================================ Pure Date & Strike Helpers
 
@@ -31,26 +41,103 @@ export function daysBetweenIso(startIso: string, endIso: string): number {
   return Math.max(0, Math.round(ms / 86_400_000));
 }
 
-/**
- * Returns the last Thursday (standard NSE monthly/quarterly expiry) of a given year & 1-based month.
- */
-export function lastThursdayOfMonth(year: number, month1: number): string {
-  const lastDay = new Date(Date.UTC(year, month1, 0)); // day 0 of next month = last day of month1
-  const dow = lastDay.getUTCDay(); // 0=Sun .. 4=Thu .. 6=Sat
-  const offset = (dow - 4 + 7) % 7;
-  lastDay.setUTCDate(lastDay.getUTCDate() - offset);
-  return formatIsoDateUtc(lastDay);
+export interface ResolvedExpiryInfo {
+  expiry: string;
+  estimated: boolean;
+  holidayShifted: boolean;
+  source: 'contract_file' | 'bhavcopy' | 'manual' | 'weekday_fallback';
+  reason: string | null;
+}
+
+export interface ExpiryResolveOptions {
+  instrument?: string;
+  contractType?: 'MONTHLY' | 'QUARTERLY';
+  rules?: MarketRulesStore | null;
+  vaultExpiries?: string[];
+  decisionDate?: string;
 }
 
 /**
- * Golden Goose Quarterly LEAPS expiry selector:
- * - Jan–Feb -> Mar
- * - Apr–May -> Jun
- * - Jul–Aug -> Sep
- * - Oct–Nov -> Dec
+ * Resolves a monthly/quarterly expiry strictly by:
+ * 1. Exchange contract calendar (`rules.contractCalendar`)
+ * 2. Historical F&O bhavcopy / vault expiries (`vaultExpiries`)
+ * 3. Fallback: dated `expiryWeekday` from `rulesAsOf` (Thu before 1 Sep 2025, Tue from 1 Sep 2025 for NIFTY),
+ *    shifted backward past weekends & exchange holidays, always marked `estimated: true`.
+ */
+export function resolveGoldenGooseExpiry(
+  year: number,
+  month1: number,
+  opts?: ExpiryResolveOptions
+): ResolvedExpiryInfo {
+  const inst = String(opts?.instrument || 'NIFTY').trim().toUpperCase();
+  const ym = `${year}-${String(month1).padStart(2, '0')}`;
+  const store = opts?.rules !== undefined ? opts.rules : getActiveRulesStore();
+  const decision = opts?.decisionDate ? opts.decisionDate.slice(0, 10) : undefined;
+
+  // 1. Contract calendar (contract file / bhavcopy rows stored in market-rules.json)
+  if (store?.contractCalendar?.length) {
+    const match = store.contractCalendar.find(
+      (c) =>
+        c.instrument.toUpperCase() === inst &&
+        c.expiry.startsWith(ym) &&
+        (!opts?.contractType || c.contractType === opts.contractType) &&
+        (!decision || !c.announcedOn || c.announcedOn <= decision)
+    );
+    if (match) {
+      return {
+        expiry: match.expiry,
+        estimated: false,
+        holidayShifted: false,
+        source: match.source,
+        reason: match.verified ? null : match.unverifiedReason || 'Unverified contract calendar entry.',
+      };
+    }
+  }
+
+  // 2. Loaded bhavcopy vault expiries for that month
+  if (opts?.vaultExpiries?.length) {
+    const monthMatches = opts.vaultExpiries.filter((e) => e.startsWith(ym)).sort();
+    if (monthMatches.length) {
+      // Monthly/quarterly contract is the last expiry traded in that month
+      return {
+        expiry: monthMatches[monthMatches.length - 1],
+        estimated: false,
+        holidayShifted: false,
+        source: 'bhavcopy',
+        reason: null,
+      };
+    }
+  }
+
+  // 3. Dated weekday fallback via single rulesAsOf resolver (shifted backward on exchange holidays)
+  const monthMid = `${ym}-15`;
+  const exchange = inferExchangeForInstrument(inst);
+  const resolved = rulesAsOf(monthMid, inst, { decisionDate: decision || monthMid, rules: store });
+  // Only fall back to historical pre-Sep 2025 Thu / post-Sep 2025 Tue if rules store didn't provide an expiryWeekday
+  const weekday =
+    resolved.expiryWeekday !== null
+      ? resolved.expiryWeekday
+      : monthMid >= '2025-09-01' && exchange === 'NSE'
+        ? 2
+        : 4;
+  const shifted = computeLastWeekdayWithHolidayShift(year, month1, weekday, resolved.holidays, exchange);
+  return {
+    expiry: shifted.expiry,
+    estimated: true,
+    holidayShifted: shifted.holidayShifted,
+    source: 'weekday_fallback',
+    reason: shifted.shiftReason
+      ? `Estimated (weekday fallback): ${shifted.shiftReason}`
+      : 'Estimated (weekday fallback — no contract file or bhavcopy expiry for period)',
+  };
+}
+
+/**
+ * Golden Goose Quarterly LEAPS expiry selector with full provenance metadata.
+ * - Jan–Feb -> Mar; Apr–May -> Jun; Jul–Aug -> Sep; Oct–Nov -> Dec
  * - Inside an expiry month (Mar, Jun, Sep, Dec) -> ALWAYS skip to the NEXT quarter!
  */
-export function getQuarterlyLeapsExpiry(dateIso: string): string {
+export function getQuarterlyLeapsExpiryInfo(dateIso: string, opts?: ExpiryResolveOptions): ResolvedExpiryInfo {
   const [y, m] = dateIso.split('-').map(Number);
   let targetYear = y;
   let targetMonth: number;
@@ -63,19 +150,30 @@ export function getQuarterlyLeapsExpiry(dateIso: string): string {
   } else if (m === 9 || m === 10 || m === 11) {
     targetMonth = 12;
   } else {
-    // Dec (12) skips to next year's March
     targetMonth = 3;
     targetYear = y + 1;
   }
-  return lastThursdayOfMonth(targetYear, targetMonth);
+  return resolveGoldenGooseExpiry(targetYear, targetMonth, {
+    ...opts,
+    contractType: 'QUARTERLY',
+    decisionDate: opts?.decisionDate || dateIso,
+  });
+}
+
+export function getQuarterlyLeapsExpiry(dateIso: string, opts?: ExpiryResolveOptions): string {
+  return getQuarterlyLeapsExpiryInfo(dateIso, opts).expiry;
 }
 
 /**
- * Returns the active monthly hedge expiry:
- * - Before rollDayOfMonth (default 18): current month's last Thursday.
- * - On/after rollDayOfMonth: next month's last Thursday.
+ * Returns the active monthly hedge expiry with full provenance metadata.
+ * - Before rollDayOfMonth (default 18): current month's resolved expiry.
+ * - On/after rollDayOfMonth: next month's resolved expiry.
  */
-export function getMonthlyHedgeExpiry(dateIso: string, rollDayOfMonth = 18): string {
+export function getMonthlyHedgeExpiryInfo(
+  dateIso: string,
+  rollDayOfMonth = 18,
+  opts?: ExpiryResolveOptions
+): ResolvedExpiryInfo {
   const [y, m, d] = dateIso.split('-').map(Number);
   let targetYear = y;
   let targetMonth = m;
@@ -86,7 +184,19 @@ export function getMonthlyHedgeExpiry(dateIso: string, rollDayOfMonth = 18): str
       targetYear += 1;
     }
   }
-  return lastThursdayOfMonth(targetYear, targetMonth);
+  return resolveGoldenGooseExpiry(targetYear, targetMonth, {
+    ...opts,
+    contractType: 'MONTHLY',
+    decisionDate: opts?.decisionDate || dateIso,
+  });
+}
+
+export function getMonthlyHedgeExpiry(
+  dateIso: string,
+  rollDayOfMonth = 18,
+  opts?: ExpiryResolveOptions
+): string {
+  return getMonthlyHedgeExpiryInfo(dateIso, rollDayOfMonth, opts).expiry;
 }
 
 /**
@@ -445,10 +555,83 @@ export function runGoldenGooseBacktest(
   const defaultVix = Math.max(5, Math.min(80, params.defaultVixPct || 14));
   const blackoutSet = new Set(params.useBlackoutDates ? params.blackoutDates : []);
 
+  const rulesStore = params.rules !== undefined ? params.rules : getActiveRulesStore();
+  const rulesVersion = rulesStore ? (rulesStore.rulesVersion || computeRulesVersionHash(rulesStore)) : 'rules-not-loaded';
+  const instrument = String(params.symbol || 'NIFTY').trim().toUpperCase();
+
   const isRealMode = params.dataMode === 'vault_real';
   const vaultIdx = isRealMode && vaultBars.length > 0 ? buildVaultIndex(vaultBars) : null;
   if (isRealMode && !vaultIdx) {
     warnings.push('Real Vault mode selected but no matching option rows were loaded.');
+  }
+
+  const startDate = sortedBars.length ? sortedBars[0].date : null;
+  const completenessCheck = startDate
+    ? checkBacktestRuleCompleteness(rulesStore, startDate, [
+        'equityPrices',
+        'chargesAndTaxes',
+        'indexLotSizes',
+        'expiryWeekdays',
+        'sessionsAndAuctions',
+      ])
+    : { complete: false, incomplete: [] };
+
+  if (startDate && !completenessCheck.complete) {
+    const summary = completenessCheck.incomplete
+      .map((i) => `${i.ruleType} (complete from ${i.earliestCompleteDate || 'not populated'})`)
+      .join(', ');
+    warnings.push(`Backtest starts ${startDate}, before complete verified rule coverage for: ${summary}.`);
+  }
+
+  const unverifiedNoticesMap = new Map<string, ReliedOnRuleNotice>();
+  const estimatedExpiriesMap = new Map<string, { expiry: string; reason: string; holidayShifted: boolean }>();
+  const recordExpiryNotice = (info: ResolvedExpiryInfo) => {
+    if (info.estimated || info.holidayShifted) {
+      const k = `${info.expiry}|${info.reason || ''}`;
+      if (!estimatedExpiriesMap.has(k)) {
+        estimatedExpiriesMap.set(k, {
+          expiry: info.expiry,
+          reason: info.reason || 'Estimated expiry',
+          holidayShifted: info.holidayShifted,
+        });
+      }
+    }
+  };
+  const recordRulesForDate = (dateIso: string) => {
+    const r = rulesAsOf(dateIso, instrument, { decisionDate: dateIso, rules: rulesStore });
+    for (const n of r.unverifiedOrEstimated) {
+      const k = `${n.group}|${n.key}|${n.effectiveFrom}`;
+      if (!unverifiedNoticesMap.has(k)) unverifiedNoticesMap.set(k, n);
+    }
+  };
+
+  if (params.strictCompleteness && startDate && !completenessCheck.complete) {
+    return {
+      trades: [],
+      equityCurve: [],
+      quarterlyPnl: [],
+      yearlyPnl: [],
+      kpis: {
+        totalTrades: 0,
+        winningTrades: 0,
+        winRatePct: 0,
+        netPoints: 0,
+        netPnlRs: 0,
+        totalCostsRs: 0,
+        maxDrawdownRs: 0,
+        avgHoldDays: 0,
+        totalRollovers: 0,
+        blockedEntries: 0,
+        missingVaultLookups: 0,
+      },
+      dataSourceLabel: isRealMode ? 'Real Vault' : 'Simulated (Black-Scholes)',
+      dataMode: params.dataMode,
+      warnings,
+      rulesVersion,
+      refused: true,
+      reliedOnRules: { unverified: [], estimatedExpiries: [] },
+      completeness: { startDate, ...completenessCheck },
+    };
   }
 
   const dataSourceLabel = isRealMode ? 'Real Vault' : 'Simulated (Black-Scholes)';
@@ -477,7 +660,15 @@ export function runGoldenGooseBacktest(
     bar: DailySpotBar,
     optionType: 'PE' | 'CE'
   ): { expiry: string; strike: number; prem: number; missing: boolean } | null => {
-    const targetExp = getQuarterlyLeapsExpiry(bar.date);
+    recordRulesForDate(bar.date);
+    const expInfo = getQuarterlyLeapsExpiryInfo(bar.date, {
+      instrument,
+      rules: rulesStore,
+      vaultExpiries: vaultIdx?.expiriesByDate.get(bar.date),
+      decisionDate: bar.date,
+    });
+    recordExpiryNotice(expInfo);
+    const targetExp = expInfo.expiry;
 
     if (isRealMode && vaultIdx) {
       const exp = nearestVaultExpiry(targetExp, vaultIdx.expiriesByDate.get(bar.date));
@@ -526,14 +717,29 @@ export function runGoldenGooseBacktest(
     forceNextMonth = false
   ): { expiry: string; strike: number; prem: number; missing: boolean } => {
     const targetStrike = computeHedgeStrike(shortStrike, optionType, otmPct);
-    const baseTargetExp = forceNextMonth
+    recordRulesForDate(bar.date);
+    const vaultExpiries = vaultIdx?.expiriesByDate.get(bar.date);
+    const baseExpInfo = forceNextMonth
       ? (() => {
           const [y, m] = bar.date.split('-').map(Number);
           const nm = m === 12 ? 1 : m + 1;
           const ny = m === 12 ? y + 1 : y;
-          return lastThursdayOfMonth(ny, nm);
+          return resolveGoldenGooseExpiry(ny, nm, {
+            instrument,
+            contractType: 'MONTHLY',
+            rules: rulesStore,
+            vaultExpiries,
+            decisionDate: bar.date,
+          });
         })()
-      : getMonthlyHedgeExpiry(bar.date, rollDay);
+      : getMonthlyHedgeExpiryInfo(bar.date, rollDay, {
+          instrument,
+          rules: rulesStore,
+          vaultExpiries,
+          decisionDate: bar.date,
+        });
+    recordExpiryNotice(baseExpInfo);
+    const baseTargetExp = baseExpInfo.expiry;
 
     if (isRealMode && vaultIdx) {
       const exp = nearestVaultExpiry(baseTargetExp, vaultIdx.expiriesByDate.get(bar.date)) || baseTargetExp;
@@ -924,6 +1130,16 @@ export function runGoldenGooseBacktest(
     dataSourceLabel,
     dataMode: params.dataMode,
     warnings,
+    rulesVersion,
+    refused: false,
+    reliedOnRules: {
+      unverified: Array.from(unverifiedNoticesMap.values()),
+      estimatedExpiries: Array.from(estimatedExpiriesMap.values()),
+    },
+    completeness: {
+      startDate,
+      ...completenessCheck,
+    },
   };
 }
 

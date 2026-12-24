@@ -1,6 +1,7 @@
 // Server-side Zerodha Kite CLI (when installed & logged in) -> Groww Live -> Yahoo Finance fallback
 // with strict SSRF-safe symbol allowlisting.
 import { fetchKiteCliCandles } from './kiteCliAdapter';
+import { formatMinutesIst, getContractCloseMinutesIst } from '../src/lib/fnoCore';
 
 export type FeedMode = 'groww' | 'yahoo' | 'sample';
 export type AllowedSymbolId =
@@ -618,8 +619,9 @@ export function solveImpliedVolatility(
 }
 
 // --- Date helpers ---
-function computeDteDays(expiryIso: string): number {
-  const expMs = Date.parse(`${expiryIso}T15:30:00+05:30`);
+function computeDteDays(expiryIso: string, marketGroup: 'INDEX' | 'MCX' = 'INDEX'): number {
+  const timing = getContractCloseMinutesIst(marketGroup, expiryIso, { isExpiringContract: marketGroup === 'INDEX' });
+  const expMs = Date.parse(`${expiryIso}T${formatMinutesIst(timing.closeMin)}:00+05:30`);
   if (!Number.isFinite(expMs)) return 7;
   const diffDays = (expMs - Date.now()) / 86_400_000;
   return Math.max(0.25, Number(diffDays.toFixed(2)));

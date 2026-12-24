@@ -14,14 +14,16 @@ import {
   type NormalizedOptionChain,
   type OptionLegQuote,
 } from './alternateFeeds';
-import { loadEffectiveMarketRules, syncRuntimeHolidaysFromCalendar } from './marketRules';
+import { loadEffectiveMarketRules, rulesAsOf, syncRuntimeHolidaysFromCalendar } from './marketRules';
 import {
   calcEMA,
   calcRSI,
   computeVerifiedMultiTfSr,
   detectOiAnomalies,
   formatCompactCount,
+  formatMinutesIst,
   getAlgoSegmentThresholds,
+  getContractCloseMinutesIst,
   getFnoSpec,
   getIstParts,
   getMarketSession,
@@ -492,14 +494,19 @@ export function computePositionDte(
   expiryIso: string | undefined,
   fallbackDte: number,
   nowMs: number,
-  marketGroup: 'INDEX' | 'MCX'
+  marketGroup: 'INDEX' | 'MCX',
+  symbol?: string
 ): number {
   const raw = String(expiryIso || '').trim();
   if (!raw) return fallbackDte;
   let expMs = NaN;
   if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    const closeTime = marketGroup === 'MCX' ? '23:30:00+05:30' : '15:30:00+05:30';
-    expMs = Date.parse(`${raw}T${closeTime}`);
+    const timing = getContractCloseMinutesIst(marketGroup, raw, {
+      symbol,
+      isExpiringContract: marketGroup === 'INDEX',
+      nowForDst: new Date(nowMs),
+    });
+    expMs = Date.parse(`${raw}T${formatMinutesIst(timing.closeMin)}:00+05:30`);
   } else {
     expMs = Date.parse(raw);
   }
@@ -1054,14 +1061,8 @@ function resolveLotSize(symbol: string, chainLotSize: number | undefined): numbe
   try {
     const loaded = loadEffectiveMarketRules();
     const today = getIstParts().dateStr;
-    const upper = symbol.toUpperCase();
-    for (const groupKey of ['indexLots', 'mcxContracts']) {
-      const rows = loaded.rules.groups[groupKey] || [];
-      const matching = rows
-        .filter((r) => (r.key.toUpperCase() === upper || r.key.toUpperCase() === `${upper}.LOT`) && r.effectiveFrom <= today)
-        .sort((a, b) => b.effectiveFrom.localeCompare(a.effectiveFrom));
-      if (matching[0] && matching[0].value > 0) return matching[0].value;
-    }
+    const lot = rulesAsOf(today, symbol, { rules: loaded.rules }).lotSize;
+    if (lot && lot > 0) return lot;
   } catch {
     // rules unavailable
   }

@@ -1148,6 +1148,25 @@ export const GoldenGooseView: React.FC = () => {
             </div>
           )}
 
+          {(result.rulesVersion || result.reliedOnRules) && (
+            <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-slate-50 dark:bg-[#0f1623] px-3.5 py-2 text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>
+                Rules version: <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">{result.rulesVersion || '—'}</span>
+              </span>
+              {result.completeness && (
+                <span className={result.completeness.complete ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-700 dark:text-amber-300'}>
+                  Completeness: {result.completeness.complete ? 'OK' : `Incomplete (${result.completeness.incomplete.length} rule group(s))`}
+                </span>
+              )}
+              {result.reliedOnRules && (
+                <span>
+                  Relied on: <span className="font-mono-num">{result.reliedOnRules.unverified.length}</span> unverified rule(s) ·{' '}
+                  <span className="font-mono-num">{result.reliedOnRules.estimatedExpiries.length}</span> estimated expiry date(s)
+                </span>
+              )}
+            </div>
+          )}
+
           {/* 6 KPIs */}
           <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             {[

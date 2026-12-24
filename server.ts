@@ -20,6 +20,7 @@ import {
   initMarketRulesStorage,
   loadDefaultMarketRules,
   loadEffectiveMarketRules,
+  rulesAsOf,
   saveMarketRulesOverride,
 } from './server/marketRules.ts';
 import {
@@ -1603,6 +1604,19 @@ app.get('/api/config/rules', (_req: Request, res: Response) => {
     });
   } catch (err) {
     res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Unable to load market rules.' });
+  }
+});
+
+app.get('/api/config/rules-as-of', (req: Request, res: Response) => {
+  try {
+    const date = String(req.query.date || new Date(Date.now() + 19_800_000).toISOString().slice(0, 10));
+    const instrument = String(req.query.instrument || 'ALL');
+    const decisionDate = req.query.decisionDate ? String(req.query.decisionDate) : undefined;
+    const loaded = loadEffectiveMarketRules();
+    const resolved = rulesAsOf(date, instrument, { decisionDate, rules: loaded.rules });
+    res.json({ ok: true, resolved });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Invalid rulesAsOf query.' });
   }
 });
 

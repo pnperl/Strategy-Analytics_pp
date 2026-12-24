@@ -1,6 +1,13 @@
 // Core domain engine for TradeDesk F&O / MCX Desk & Autonomous AI Algo Trader.
 // Pure TypeScript with zero React dependencies — safe in browser and Node.
 
+import {
+  getActiveRulesStore,
+  rulesAsOf,
+  setActiveRulesStore,
+  type MarketRulesStore,
+} from './rulesResolver';
+
 export type MarketSegment = 'INDEX' | 'MCX_ENERGY' | 'MCX_BULLION' | 'MCX_METAL';
 export type DataFeedMode = 'flattrade' | 'yahoo' | 'groww' | 'sample' | 'eod';
 export type OptionType = 'CE' | 'PE';
@@ -342,39 +349,24 @@ export function getFnoSpec(id: string): FnoSymbolSpec {
   return FNO_SYMBOL_MAP[id.toUpperCase()] || FNO_SYMBOLS[0];
 }
 
-type MinimalMarketRuleRow = { key: string; value: number; effectiveFrom: string };
-type MinimalMarketRules = { groups?: Record<string, MinimalMarketRuleRow[]> };
+type MinimalMarketRuleRow = { key: string; value: unknown; effectiveFrom: string; effectiveTo?: string | null };
+type MinimalMarketRules = Partial<MarketRulesStore> & { groups?: Record<string, MinimalMarketRuleRow[]> };
 let runtimeMarketRules: MinimalMarketRules | null = null;
 
 export function setRuntimeMarketRules(rules: MinimalMarketRules | null): void {
   runtimeMarketRules = rules;
+  setActiveRulesStore(rules && rules.groups ? (rules as MarketRulesStore) : null);
 }
 
-// Date-dependent lot sizes sourced strictly from /api/config/rules (config/market-rules.json).
+// Date-dependent lot sizes sourced strictly from rulesAsOf (config/market-rules.json).
 // Returns null when market rules have not been loaded or do not define the symbol.
 export function getEffectiveLotSize(id: string, tradeDateIso?: string): number | null {
   const upper = String(id || '').toUpperCase();
   const dateStr = (tradeDateIso || new Date().toISOString().slice(0, 10)).slice(0, 10);
-  if (!runtimeMarketRules?.groups) return null;
-
-  const idxRows = runtimeMarketRules.groups.indexLots || [];
-  let best: MinimalMarketRuleRow | null = null;
-  for (const r of idxRows) {
-    if (r.key.toUpperCase() === upper && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
-      best = r;
-    }
-  }
-  if (best && Number.isFinite(best.value) && best.value > 0) return best.value;
-
-  const mcxRows = runtimeMarketRules.groups.mcxContracts || [];
-  for (const r of mcxRows) {
-    if (r.key.toUpperCase() === `${upper}.LOT` && r.effectiveFrom <= dateStr && (!best || r.effectiveFrom >= best.effectiveFrom)) {
-      best = r;
-    }
-  }
-  if (best && Number.isFinite(best.value) && best.value > 0) return best.value;
-
-  return null;
+  const store = (runtimeMarketRules && runtimeMarketRules.groups ? (runtimeMarketRules as MarketRulesStore) : null) || getActiveRulesStore();
+  if (!store?.groups) return null;
+  const resolved = rulesAsOf(dateStr, upper, { rules: store });
+  return resolved.lotSize && Number.isFinite(resolved.lotSize) && resolved.lotSize > 0 ? resolved.lotSize : null;
 }
 
 // ============================================================ Compact Indian Number Formatting
@@ -421,6 +413,68 @@ export interface MarketSessionStatus {
   minutesToClose: number;
   detail: string;
   openWindowText: string;
+  closeMin?: number;
+  lateEntryMin?: number;
+  eodSquareOffMin?: number;
+  settlementMethod?: string;
+  casWindow?: string | null;
+}
+
+export function formatMinutesIst(totalMin: number): string {
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function getContractCloseMinutesIst(
+  marketGroup: 'INDEX' | 'MCX',
+  dateIso: string,
+  opts?: {
+    symbol?: string;
+    isExpiringContract?: boolean;
+    isCash?: boolean;
+    nowForDst?: Date;
+  }
+): {
+  openMin: number;
+  closeMin: number;
+  lateEntryMin: number;
+  eodSquareOffMin: number;
+  settlementMethod: string;
+  casWindow: string | null;
+} {
+  if (marketGroup === 'MCX') {
+    const dt = opts?.nowForDst || new Date(`${dateIso.slice(0, 10)}T12:00:00Z`);
+    const closeMin = isUsDstForMcx(dt) ? 23 * 60 + 30 : 23 * 60 + 55;
+    return {
+      openMin: 9 * 60,
+      closeMin,
+      lateEntryMin: closeMin - 25,
+      eodSquareOffMin: closeMin - 15,
+      settlementMethod: 'MCX_DUE_DATE_RATE',
+      casWindow: null,
+    };
+  }
+  const resolved = rulesAsOf(dateIso.slice(0, 10), opts?.symbol || 'ALL');
+  const s = resolved.session;
+  const openMin = s.cashOpenMinIst;
+  const closeMin = opts?.isCash
+    ? s.cashCloseMinIst
+    : opts?.isExpiringContract
+      ? s.foExpiringIndexCloseMinIst
+      : s.foNormalCloseMinIst;
+  const casWindow =
+    s.casEnabled && s.casStartMinIst !== null && s.casEndMinIst !== null
+      ? `${formatMinutesIst(s.casStartMinIst)}–${formatMinutesIst(s.casEndMinIst)} IST`
+      : null;
+  return {
+    openMin,
+    closeMin,
+    lateEntryMin: closeMin - 25,
+    eodSquareOffMin: closeMin - 15,
+    settlementMethod: s.expirySettlementMethod,
+    casWindow,
+  };
 }
 
 export function getIstParts(now = new Date()): {
@@ -604,18 +658,23 @@ export const MCX_EVENING_OPEN_MIN = 17 * 60; // 17:00 IST
 export function getMarketSession(
   marketGroup: 'INDEX' | 'MCX',
   now = new Date(),
-  exchange?: 'NSE' | 'BSE' | 'MCX'
+  exchange?: 'NSE' | 'BSE' | 'MCX',
+  contractOpts?: { symbol?: string; isExpiringContract?: boolean; isCash?: boolean }
 ): MarketSessionStatus {
   const ist = getIstParts(now);
   const isWeekend = ist.day === 0 || ist.day === 6;
-  const mcxCloseMin = isUsDstForMcx(now) ? 23 * 60 + 30 : 23 * 60 + 55;
-  const openMin = marketGroup === 'INDEX' ? 9 * 60 + 15 : 9 * 60;
-  const chopEndMin = marketGroup === 'INDEX' ? 9 * 60 + 45 : 9 * 60 + 20;
-  const closeMin = marketGroup === 'INDEX' ? 15 * 60 + 30 : mcxCloseMin;
-  const lateEntryMin = closeMin - 25;
-  const eodSquareOffMin = closeMin - 15;
-  const mcxCloseLabel = mcxCloseMin === 23 * 60 + 30 ? '23:30' : '23:55';
-  const openWindowText = marketGroup === 'INDEX' ? '09:15–15:30 IST' : `09:00–${mcxCloseLabel} IST`;
+  const timing = getContractCloseMinutesIst(marketGroup, ist.dateStr, {
+    symbol: contractOpts?.symbol,
+    isExpiringContract: contractOpts?.isExpiringContract,
+    isCash: contractOpts?.isCash,
+    nowForDst: now,
+  });
+  const openMin = timing.openMin;
+  const chopEndMin = marketGroup === 'INDEX' ? openMin + 30 : openMin + 20;
+  const closeMin = timing.closeMin;
+  const lateEntryMin = timing.lateEntryMin;
+  const eodSquareOffMin = timing.eodSquareOffMin;
+  const openWindowText = `${formatMinutesIst(openMin)}–${formatMinutesIst(closeMin)} IST`;
 
   if (isWeekend) {
     return {
@@ -728,6 +787,11 @@ export function getMarketSession(
       minutesToClose: 0,
       detail: `Opens in ${Math.floor(mins / 60)}h ${mins % 60}m (${openWindowText})`,
       openWindowText,
+      closeMin,
+      lateEntryMin,
+      eodSquareOffMin,
+      settlementMethod: timing.settlementMethod,
+      casWindow: timing.casWindow,
     };
   }
 
@@ -745,6 +809,11 @@ export function getMarketSession(
       minutesToClose: 0,
       detail: `Session ended (${openWindowText})`,
       openWindowText,
+      closeMin,
+      lateEntryMin,
+      eodSquareOffMin,
+      settlementMethod: timing.settlementMethod,
+      casWindow: timing.casWindow,
     };
   }
 
@@ -764,6 +833,11 @@ export function getMarketSession(
       minutesToClose,
       detail: `Avoid fresh entries until ${marketGroup === 'INDEX' ? '09:45' : '09:20'} IST`,
       openWindowText,
+      closeMin,
+      lateEntryMin,
+      eodSquareOffMin,
+      settlementMethod: timing.settlementMethod,
+      casWindow: timing.casWindow,
     };
   }
 
@@ -779,8 +853,13 @@ export function getMarketSession(
       shouldPauseScans: false,
       istTimeStr: ist.timeStr,
       minutesToClose,
-      detail: `Final ${minutesToClose}m — auto square-off active`,
+      detail: `Final ${minutesToClose}m — auto square-off active (close ${formatMinutesIst(closeMin)} IST)`,
       openWindowText,
+      closeMin,
+      lateEntryMin,
+      eodSquareOffMin,
+      settlementMethod: timing.settlementMethod,
+      casWindow: timing.casWindow,
     };
   }
 
@@ -796,8 +875,13 @@ export function getMarketSession(
       shouldPauseScans: false,
       istTimeStr: ist.timeStr,
       minutesToClose,
-      detail: `Final ${minutesToClose}m — new entries blocked`,
+      detail: `Final ${minutesToClose}m — new entries blocked (close ${formatMinutesIst(closeMin)} IST)`,
       openWindowText,
+      closeMin,
+      lateEntryMin,
+      eodSquareOffMin,
+      settlementMethod: timing.settlementMethod,
+      casWindow: timing.casWindow,
     };
   }
 
@@ -812,8 +896,13 @@ export function getMarketSession(
     shouldPauseScans: false,
     istTimeStr: ist.timeStr,
     minutesToClose,
-    detail: `Closes in ${Math.floor(minutesToClose / 60)}h ${minutesToClose % 60}m`,
+    detail: `Closes in ${Math.floor(minutesToClose / 60)}h ${minutesToClose % 60}m (${formatMinutesIst(closeMin)} IST)`,
     openWindowText,
+    closeMin,
+    lateEntryMin,
+    eodSquareOffMin,
+    settlementMethod: timing.settlementMethod,
+    casWindow: timing.casWindow,
   };
 }
 

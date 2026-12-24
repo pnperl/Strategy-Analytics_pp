@@ -5,26 +5,24 @@ import {
   type ExchangeHoliday,
   type McxHoliday,
 } from './fnoCore';
+import {
+  computeRulesVersionHash,
+  rulesAsOf,
+  setActiveRulesStore,
+  type MarketRuleRow,
+  type MarketRulesStore,
+  type ResolvedRulesAsOf,
+  type RuleCompletenessEntry,
+} from './rulesResolver';
 
-export interface MarketRuleRow {
-  key: string;
-  label: string;
-  value: number;
-  unit?: string;
-  effectiveFrom: string;
-  source: string;
-  lastVerified: string;
-  reviewTrigger?: boolean;
-}
+export {
+  rulesAsOf,
+  type MarketRuleRow,
+  type ResolvedRulesAsOf,
+  type RuleCompletenessEntry,
+};
 
-export interface MarketRulesConfig {
-  schemaVersion: number;
-  description?: string;
-  groups: Record<string, MarketRuleRow[]>;
-  exchangeHolidays: ExchangeHoliday[];
-  mcxHolidays?: McxHoliday[];
-  calendarEventsFile?: string;
-}
+export type MarketRulesConfig = MarketRulesStore;
 
 export interface ConfigAuditWarning {
   file: 'config/market-rules.json' | 'config/calendar-events.json';
@@ -66,6 +64,7 @@ export interface MarketRulesRuntimeState {
   loaded: boolean;
   error: string | null;
   rules: MarketRulesConfig | null;
+  rulesVersion: string | null;
   warnings: ConfigAuditWarning[];
 }
 
@@ -74,6 +73,7 @@ let state: MarketRulesRuntimeState = {
   loaded: false,
   error: null,
   rules: null,
+  rulesVersion: null,
   warnings: [],
 };
 
@@ -109,26 +109,35 @@ export function lookupRuleValue(
   let best: MarketRuleRow | null = null;
   for (const r of rows) {
     if (r.key !== key) continue;
-    if (r.effectiveFrom <= d && (!best || r.effectiveFrom >= best.effectiveFrom)) {
+    if (r.effectiveTo && r.effectiveTo < d) continue;
+    if (
+      r.effectiveFrom <= d &&
+      (!best ||
+        r.effectiveFrom > best.effectiveFrom ||
+        (r.effectiveFrom === best.effectiveFrom && (r.revision || 1) >= (best.revision || 1)))
+    ) {
       best = r;
     }
   }
-  return best ? best.value : null;
+  return best && typeof best.value === 'number' ? best.value : null;
 }
 
 export function clearMarketRulesFromRuntime(errorMessage: string): void {
+  setActiveRulesStore(null);
   setRuntimeMarketRules(null);
   for (const spec of Object.values(FNO_SYMBOL_MAP)) {
     spec.lotSize = null;
   }
   if (typeof window !== 'undefined') {
-    delete (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig }).TD_MARKET_RULES;
+    delete (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig; TD_RULES_AS_OF?: typeof rulesAsOf }).TD_MARKET_RULES;
+    delete (window as unknown as { TD_RULES_AS_OF?: typeof rulesAsOf }).TD_RULES_AS_OF;
   }
   state = {
     status: 'error',
     loaded: false,
     error: errorMessage,
     rules: null,
+    rulesVersion: null,
     warnings: [],
   };
   emitState();
@@ -138,38 +147,36 @@ export function applyMarketRulesToRuntime(
   rules: MarketRulesConfig,
   warnings: ConfigAuditWarning[] = []
 ): void {
-  setRuntimeMarketRules(rules);
+  const version = rules.rulesVersion || computeRulesVersionHash(rules);
+  const withVersion: MarketRulesConfig = { ...rules, rulesVersion: version };
+  setActiveRulesStore(withVersion);
+  setRuntimeMarketRules(withVersion as Parameters<typeof setRuntimeMarketRules>[0]);
   setRuntimeHolidays({
-    exchangeHolidays: rules.exchangeHolidays,
-    mcxHolidays: rules.mcxHolidays,
+    exchangeHolidays: withVersion.exchangeHolidays as ExchangeHoliday[],
+    mcxHolidays: withVersion.mcxHolidays as McxHoliday[] | undefined,
   });
 
-  // Sync index & MCX lot sizes / strike steps strictly from /api/config/rules
+  // Sync index & MCX lot sizes / strike steps strictly via rulesAsOf
   const today = new Date().toISOString().slice(0, 10);
   for (const [id, spec] of Object.entries(FNO_SYMBOL_MAP)) {
-    if (spec.marketGroup === 'INDEX') {
-      const lot = lookupRuleValue(rules, 'indexLots', id, today);
-      const step = lookupRuleValue(rules, 'indexStrikeSteps', id, today);
-      spec.lotSize = lot && lot > 0 ? lot : null;
-      if (step && step > 0) spec.strikeStep = step;
-    } else {
-      const lot = lookupRuleValue(rules, 'mcxContracts', `${id}.lot`, today);
-      const step = lookupRuleValue(rules, 'mcxContracts', `${id}.step`, today);
-      spec.lotSize = lot && lot > 0 ? lot : null;
-      if (step && step > 0) spec.strikeStep = step;
-    }
+    const resolved = rulesAsOf(today, id, { rules: withVersion });
+    spec.lotSize = resolved.lotSize && resolved.lotSize > 0 ? resolved.lotSize : null;
+    if (resolved.strikeStep && resolved.strikeStep > 0) spec.strikeStep = resolved.strikeStep;
   }
 
-  // Expose on window for td-core.js (slippage & charges)
+  // Expose on window for td-core.js (slippage, charges & single rulesAsOf resolver)
   if (typeof window !== 'undefined') {
-    (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig }).TD_MARKET_RULES = rules;
+    (window as unknown as { TD_MARKET_RULES?: MarketRulesConfig }).TD_MARKET_RULES = withVersion;
+    (window as unknown as { TD_RULES_AS_OF?: typeof rulesAsOf }).TD_RULES_AS_OF = (date, inst, opts) =>
+      rulesAsOf(date, inst, { ...opts, rules: withVersion });
   }
 
   state = {
     status: 'loaded',
     loaded: true,
     error: null,
-    rules,
+    rules: withVersion,
+    rulesVersion: version,
     warnings,
   };
   emitState();

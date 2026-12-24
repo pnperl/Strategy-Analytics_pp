@@ -24,7 +24,20 @@ const GROUP_LABELS: Record<string, string> = {
   charges: 'Statutory Charges, STT, CTT & Slippage',
   riskDefaults: 'Risk & Sizing Defaults',
   tradingSchedule: 'Expiry Weekdays & Market Hours',
+  sessionsAndAuctions: 'Sessions, CAS & Settlement Rules',
+  tickSizes: 'Tick Sizes',
+  priceBandsAndFreeze: 'Price Bands & Freeze Quantity',
 };
+
+function formatRuleValue(val: MarketRuleRow['value']): string {
+  if (val === null || val === undefined) return '— (unpopulated)';
+  if (typeof val === 'object') {
+    return Object.entries(val)
+      .map(([k, v]) => `${k}=${v ?? 'null'}`)
+      .join(', ');
+  }
+  return String(val);
+}
 
 const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -233,7 +246,7 @@ export const MarketRulesView: React.FC = () => {
                   group,
                   r.key,
                   r.label,
-                  r.value,
+                  formatRuleValue(r.value),
                   r.unit || '',
                   r.effectiveFrom,
                   r.source,
@@ -361,10 +374,10 @@ export const MarketRulesView: React.FC = () => {
                 <tr key={stKey} className="hover:bg-slate-50/70 dark:hover:bg-[#19253b]/40">
                   <td className="py-2 px-3 font-mono-num font-semibold text-slate-900 dark:text-slate-100">{r.key}</td>
                   <td className="py-2 px-3 text-slate-700 dark:text-slate-300">{r.label}</td>
-                  <td className="py-2 px-3 text-right font-mono-num font-semibold">
-                    {r.value} {r.unit ? <span className="text-[10px] text-slate-500">{r.unit}</span> : null}
+                  <td className="py-2 px-3 text-right font-mono-num font-semibold max-w-[260px] break-words">
+                    {formatRuleValue(r.value)} {r.unit ? <span className="text-[10px] text-slate-500">{r.unit}</span> : null}
                   </td>
-                  <td className="py-2 px-3 font-mono-num">{r.effectiveFrom}</td>
+                  <td className="py-2 px-3 font-mono-num">{r.effectiveFrom}{r.effectiveTo ? ` → ${r.effectiveTo}` : ''}</td>
                   <td className="py-2 px-3 max-w-[220px] truncate text-slate-600 dark:text-slate-300" title={r.source}>{r.source}</td>
                   <td className="py-2 px-3 font-mono-num">{r.lastVerified}</td>
                   <td className="py-2 px-3">
@@ -425,6 +438,31 @@ export const MarketRulesView: React.FC = () => {
           ))}
         </div>
       </div>
+
+      {/* Backtest Rule Completeness Dates */}
+      {draft?.completeness && Object.keys(draft.completeness).length > 0 && (
+        <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-4 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-slate-900 dark:text-slate-100">Rule Store Completeness Dates (for Backtests)</span>
+            <span className="font-mono-num text-[11px] text-slate-500 dark:text-slate-400">
+              Rules version: {draft.rulesVersion || '—'} · Schema v{draft.schemaVersion}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px]">
+            {Object.entries(draft.completeness).map(([k, info]) => (
+              <div key={k} className="rounded border border-slate-200/70 dark:border-[#23314c]/70 p-2 space-y-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono-num font-semibold text-slate-900 dark:text-slate-100">{k}</span>
+                  <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${info.verified ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300' : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'}`}>
+                    {info.earliestCompleteDate || 'UNPOPULATED'}
+                  </span>
+                </div>
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">{info.note}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

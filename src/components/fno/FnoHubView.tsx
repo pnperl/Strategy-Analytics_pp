@@ -11,10 +11,12 @@ import {
   buildOptionChain,
   computeVerifiedMultiTfSr,
   detectOiAnomalies,
+  formatMinutesIst,
   formatOptPx,
   formatStrike,
   generateSyntheticCandles,
   getAvailableExpiries,
+  getContractCloseMinutesIst,
   getFnoSpec,
   getMarketSession,
   isQuoteFresh,
@@ -279,7 +281,8 @@ export const FnoHubView: React.FC<FnoHubViewProps> = ({
 
   const expiries = liveExpiries.length
     ? liveExpiries.map((iso) => {
-        const dte = Math.max(0.25, Number(((Date.parse(`${iso}T15:30:00+05:30`) - Date.now()) / 86_400_000).toFixed(1)));
+        const timing = getContractCloseMinutesIst(spec.marketGroup, iso, { symbol: spec.id, isExpiringContract: spec.marketGroup === 'INDEX' });
+        const dte = Math.max(0.25, Number(((Date.parse(`${iso}T${formatMinutesIst(timing.closeMin)}:00+05:30`) - Date.now()) / 86_400_000).toFixed(1)));
         const lbl = new Date(`${iso}T12:00:00+05:30`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', timeZone: 'Asia/Kolkata' });
         return { dateIso: iso, shortLabel: lbl, label: lbl, dte, isLowDte: dte <= 2 };
       })

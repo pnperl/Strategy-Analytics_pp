@@ -1220,9 +1220,9 @@ export const PaperTraderView: React.FC<PaperTraderViewProps> = ({
                     <div className="rounded-lg border border-slate-200 dark:border-[#23314c] bg-white dark:bg-[#131c2e] p-2.5 space-y-1">
                       <div className="font-bold text-slate-900 dark:text-slate-100">Session Windows (IST)</div>
                       <ul className="space-y-0.5 text-[10.5px] font-mono-num text-slate-600 dark:text-slate-400">
-                        <li>INDEX: 09:15–15:30 · Opening chop 09:15–09:45</li>
+                        <li>INDEX: derived from dated rulesAsOf (from 7 Dec 2026: cash 15:30, CAS 15:30–15:40, F&amp;O 15:45, expiring index 15:30)</li>
                         <li>MCX: 09:00–23:30 (EDT) / 23:55 (EST) · Chop 09:00–09:20</li>
-                        <li>Late-entry cutoff: final 25m · EOD square-off: final 15m</li>
+                        <li>Late-entry cutoff: final 25m of contract close · EOD square-off: final 15m</li>
                         <li>Weekends &amp; NSE/BSE/MCX holidays: blocked</li>
                       </ul>
                     </div>

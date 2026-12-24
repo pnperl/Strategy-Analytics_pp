@@ -399,7 +399,12 @@ export async function evaluateBracketTriggersOnce(params: {
       const marketGroup: 'INDEX' | 'MCX' = symUpper.startsWith('MCX_') ? 'MCX' : 'INDEX';
       const exchange: 'NSE' | 'BSE' | 'MCX' =
         marketGroup === 'MCX' ? 'MCX' : symUpper === 'SENSEX' ? 'BSE' : 'NSE';
-      const session = getMarketSession(marketGroup, new Date(now), exchange);
+      const todayIst = new Date(now + 19_800_000).toISOString().slice(0, 10);
+      const isExpiringContract = Boolean(pos.expiryIso && pos.expiryIso.slice(0, 10) === todayIst);
+      const session = getMarketSession(marketGroup, new Date(now), exchange, {
+        symbol: symUpper,
+        isExpiringContract,
+      });
       // Do not close or mark stale while that market is closed (weekend, holiday, off-hours).
       if (!session.isOpen) {
         continue;

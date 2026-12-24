@@ -50,6 +50,7 @@ import {
   computeSlippageFillPrice,
   mergeById,
 } from '../lib/paperSyncHelpers';
+import { adjustOpenPaperPositionForCorporateAction } from '../lib/corporateActions';
 
 export interface CloudSyncState {
   status: 'disconnected' | 'connecting' | 'synced' | 'error';
@@ -83,6 +84,8 @@ export interface UnifiedPaperPosition {
   openedAt: string;
   strategy: string;
   note?: string;
+  appliedCorpActionIds?: string[];
+  dividendCredit?: number;
   maxHoldMin?: number;
   segment: 'EQUITY' | MarketSegment;
   directionNote?: string;
@@ -638,6 +641,36 @@ export function PaperProvider({
     setRulesState(getMarketRulesState());
     return subscribeMarketRules(setRulesState);
   }, []);
+
+  // Idempotently apply dated corporate actions (splits, bonuses, dividends) to open paper positions on ex-date
+  useEffect(() => {
+    const actions = rulesState.rules?.corporateActions || [];
+    if (!actions.length) return;
+    const todayIst = getIstParts(new Date()).dateStr;
+    setAccount((prev) => {
+      if (!prev.positions.length) return prev;
+      let changed = false;
+      let cashDelta = 0;
+      const nextPositions = prev.positions.map((pos) => {
+        let cur = pos as UnifiedPaperPosition;
+        for (const act of actions) {
+          const res = adjustOpenPaperPositionForCorporateAction(cur, act, todayIst);
+          if (res.applied) {
+            changed = true;
+            cashDelta += res.dividendDelta;
+            cur = res.position as UnifiedPaperPosition;
+          }
+        }
+        return cur;
+      });
+      if (!changed) return prev;
+      return {
+        ...prev,
+        cash: Math.round((prev.cash + cashDelta) * 100) / 100,
+        positions: nextPositions,
+      };
+    });
+  }, [rulesState.rules?.corporateActions, rulesState.rulesVersion]);
 
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -1664,8 +1697,12 @@ export function PaperProvider({
         }
 
         if (!reason && pos.isOption) {
-          const mktGroup = pos.symbol.toUpperCase().startsWith('MCX_') ? 'MCX' : 'INDEX';
-          if (getMarketSession(mktGroup).isEodSquareOff) {
+          const symUpper = pos.symbol.toUpperCase();
+          const mktGroup = symUpper.startsWith('MCX_') ? 'MCX' : 'INDEX';
+          const ex = mktGroup === 'MCX' ? 'MCX' : symUpper === 'SENSEX' ? 'BSE' : 'NSE';
+          const todayIst = getIstParts(new Date()).dateStr;
+          const isExpiringContract = Boolean(pos.expiryIso && pos.expiryIso.slice(0, 10) === todayIst);
+          if (getMarketSession(mktGroup, new Date(), ex, { symbol: symUpper, isExpiringContract }).isEodSquareOff) {
             reason = 'EOD Square-Off';
           }
         }

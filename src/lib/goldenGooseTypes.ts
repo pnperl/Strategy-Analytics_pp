@@ -1,3 +1,5 @@
+import type { MarketRulesStore, ReliedOnRuleNotice } from './rulesResolver';
+
 export type GoldenGooseRange = '1y' | '2y' | '5y' | '10y';
 
 export type GoldenGooseDataMode = 'vault_real' | 'simulated_bs';
@@ -71,6 +73,8 @@ export interface GoldenGooseParams {
   blackoutDates: string[]; // YYYY-MM-DD
   dataMode: GoldenGooseDataMode;
   symbol?: string;
+  rules?: MarketRulesStore | null;
+  strictCompleteness?: boolean;
 }
 
 export interface GoldenGooseTrade {
@@ -150,4 +154,15 @@ export interface GoldenGooseResult {
   dataSourceLabel: string;
   dataMode: GoldenGooseDataMode;
   warnings: string[];
+  rulesVersion?: string;
+  refused?: boolean;
+  reliedOnRules?: {
+    unverified: ReliedOnRuleNotice[];
+    estimatedExpiries: Array<{ expiry: string; reason: string; holidayShifted: boolean }>;
+  };
+  completeness?: {
+    startDate: string | null;
+    complete: boolean;
+    incomplete: Array<{ ruleType: string; earliestCompleteDate: string | null; verified: boolean; note: string }>;
+  };
 }
