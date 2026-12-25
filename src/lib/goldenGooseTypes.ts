@@ -166,3 +166,82 @@ export interface GoldenGooseResult {
     incomplete: Array<{ ruleType: string; earliestCompleteDate: string | null; verified: boolean; note: string }>;
   };
 }
+
+export type HfSourceId =
+  | 'pavan2pk_daily'
+  | 'rissin_daily'
+  | 'trademarkk_1m'
+  | 'optiondatashop_1m';
+
+export type HfIndependenceGroup =
+  | 'nse_bhavcopy_mirror'
+  | 'independent_trademarkk'
+  | 'independent_optiondatashop';
+
+export type VerificationOverallStatus =
+  | 'verified_independent'
+  | 'mirror_match_only'
+  | 'divergence_detected'
+  | 'insufficient_overlap'
+  | 'single_source';
+
+export interface PriceDiffSample {
+  date: string;
+  symbol: string;
+  expiry: string;
+  strike: number;
+  optionType: 'CE' | 'PE';
+  primaryClose: number;
+  secondaryClose: number;
+  absDiff: number;
+  pctDiff: number;
+}
+
+export interface SourceComparisonResult {
+  secondaryId: HfSourceId;
+  secondaryLabel: string;
+  secondaryRepo: string;
+  independence: 'mirror' | 'independent';
+  secondaryBars: number;
+  overlapCount: number;
+  withinToleranceCount: number;
+  matchPct: number;
+  exactMatchPct: number;
+  medianAbsDiff: number | null;
+  medianPctDiff: number | null;
+  maxAbsDiff: number | null;
+  status: 'verified_independent' | 'mirror_exact' | 'mirror_mismatch' | 'divergence_detected' | 'insufficient_overlap';
+  note: string;
+  sampleDiffs: PriceDiffSample[];
+}
+
+export interface SourceLoadSummary {
+  id: HfSourceId;
+  label: string;
+  repoId: string;
+  license: string;
+  granularity: string;
+  independenceGroup: HfIndependenceGroup;
+  ok: boolean;
+  error?: string;
+  filesLoaded: string[];
+  rawRows: number;
+  dailyBars: number;
+  dateRange: [string, string] | null;
+  hasOi: boolean;
+  elapsedMs: number;
+}
+
+export interface VaultVerificationReport {
+  checkedAt: string;
+  primaryId: HfSourceId;
+  primaryLabel: string;
+  primaryBars: number;
+  absToleranceRs: number;
+  pctTolerancePct: number;
+  overallStatus: VerificationOverallStatus;
+  summaryNote: string;
+  sources: SourceLoadSummary[];
+  comparisons: SourceComparisonResult[];
+}
+

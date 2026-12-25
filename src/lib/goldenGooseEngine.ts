@@ -354,10 +354,113 @@ function pickField(row: Record<string, unknown>, keys: string[]): unknown {
   return undefined;
 }
 
+function toFiniteNumber(raw: unknown): number {
+  if (raw == null || raw === '') return NaN;
+  if (typeof raw === 'bigint') return Number(raw);
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+/**
+ * Extracts a comparable sortable timestamp (ms) from a row's datetime/timestamp field.
+ */
+function extractRowTimestampMs(row: Record<string, unknown>): number {
+  const raw = pickField(row, ['datetime', 'timestamp', 'TIMESTAMP', 'TradDt', 'date', 'trading_day']);
+  if (raw == null || raw === '') return 0;
+  if (raw instanceof Date) return Number.isNaN(raw.getTime()) ? 0 : raw.getTime();
+  if (typeof raw === 'bigint') {
+    const n = Number(raw);
+    return n > 1e12 ? n : n > 1e9 ? n * 1000 : n;
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return raw > 1e12 ? raw : raw > 1e9 ? raw * 1000 : raw;
+  }
+  const ms = Date.parse(String(raw).trim());
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Collapses intraday (e.g. 1-minute) option rows into one daily EOD bar per
+ * (date, symbol, expiry, strike, optionType), keeping the latest timestamp's close/OI.
+ */
+export function aggregateDailyEodRows(
+  rows: Record<string, unknown>[],
+  filterSymbol?: string
+): { bars: VaultOptionBar[]; detectedSymbols: string[]; dateRange: [string, string] | null; rawBarCount: number } {
+  const symFilter = filterSymbol ? filterSymbol.toUpperCase().replace(/^\^/, '').replace('NSEI', 'NIFTY') : null;
+  const bestByKey = new Map<string, { bar: VaultOptionBar; ts: number }>();
+  const symbolsSet = new Set<string>();
+  let minDate = '';
+  let maxDate = '';
+  let rawBarCount = 0;
+
+  for (const row of rows) {
+    const rawSym = pickField(row, ['TckrSymb', 'SYMBOL', 'symbol', 'underlying', 'stock_code', 'ticker']);
+    const sym = String(rawSym || '').trim().toUpperCase();
+    if (!sym) continue;
+
+    const rawOpt = pickField(row, ['OptnTp', 'OPTION_TYP', 'option_type', 'optionType', 'right', 'optt', 'type', 'ce_pe']);
+    const optStr = String(rawOpt || '').trim().toUpperCase();
+    if (optStr !== 'CE' && optStr !== 'PE' && optStr !== 'CALL' && optStr !== 'PUT') continue;
+    const optionType: 'CE' | 'PE' = optStr === 'CE' || optStr === 'CALL' ? 'CE' : 'PE';
+
+    const date = normalizeDateValue(
+      pickField(row, ['TradDt', 'trading_day', 'trade_date', 'tradeDate', 'date', 'datetime', 'TIMESTAMP', 'dt'])
+    );
+    const expiry = normalizeDateValue(
+      pickField(row, ['XpryDt', 'EXPIRY_DT', 'expiry', 'expiry_date', 'expiryDate', 'exp'])
+    );
+    if (!date || !expiry) continue;
+
+    const strike = toFiniteNumber(pickField(row, ['StrkPric', 'STRIKE_PR', 'strike', 'strike_price', 'strikePrice']));
+    const close = toFiniteNumber(
+      pickField(row, ['ClsPric', 'CLOSE', 'close', 'premium', 'ltp', 'SttlmPric', 'SETTLE_PR', 'settle'])
+    );
+    if (!Number.isFinite(strike) || strike <= 0 || !Number.isFinite(close) || close <= 0) continue;
+
+    symbolsSet.add(sym);
+    if (symFilter && sym !== symFilter && !(symFilter === 'NIFTY' && sym === 'NIFTY50')) continue;
+    rawBarCount += 1;
+
+    const settleVal = toFiniteNumber(pickField(row, ['SttlmPric', 'SETTLE_PR', 'settle_price', 'settle']));
+    const oiVal = toFiniteNumber(pickField(row, ['OpnIntrst', 'OPEN_INT', 'oi', 'open_interest']));
+    const ts = extractRowTimestampMs(row);
+    const key = `${date}|${sym}|${expiry}|${strike}|${optionType}`;
+    const existing = bestByKey.get(key);
+    if (!existing || ts >= existing.ts) {
+      bestByKey.set(key, {
+        ts,
+        bar: {
+          date,
+          symbol: sym,
+          expiry,
+          strike,
+          optionType,
+          close,
+          settle: Number.isFinite(settleVal) && settleVal > 0 ? settleVal : null,
+          oi: Number.isFinite(oiVal) && oiVal >= 0 ? oiVal : null,
+        },
+      });
+    }
+    if (!minDate || date < minDate) minDate = date;
+    if (!maxDate || date > maxDate) maxDate = date;
+  }
+
+  return {
+    bars: Array.from(bestByKey.values()).map((v) => v.bar),
+    detectedSymbols: Array.from(symbolsSet).sort(),
+    dateRange: minDate && maxDate ? [minDate, maxDate] : null,
+    rawBarCount,
+  };
+}
+
 /**
  * Normalizes Parquet / CSV / JSON rows from:
  * - NSE UDiFF Bhavcopy (TradDt, TckrSymb, XpryDt, StrkPric, OptnTp, ClsPric, SttlmPric, OpnIntrst)
  * - Legacy NSE Bhavcopy (TIMESTAMP, SYMBOL, EXPIRY_DT, STRIKE_PR, OPTION_TYP, CLOSE, SETTLE_PR, OPEN_INT)
+ * - Pavan2pk / rissin nse-options-intraday (date, underlying, expiry, strike, option_type, close, oi, settle_price)
+ * - thetrademarkk india-index-options-1m (trading_day, timestamp, symbol, expiry, strike, option_type, close, open_interest)
+ * - Optiondatashop nifty-options-1min (datetime, stock_code, expiry_date, strike_price, right, close, open_interest)
  * - nse_fno_vault_sync.py exports (date, symbol, expiry, strike, option_type/type, close/premium/ltp, oi)
  */
 export function normalizeVaultRows(
@@ -371,33 +474,33 @@ export function normalizeVaultRows(
   let maxDate = '';
 
   for (const row of rows) {
-    const rawSym = pickField(row, ['TckrSymb', 'SYMBOL', 'symbol', 'underlying', 'ticker']);
+    const rawSym = pickField(row, ['TckrSymb', 'SYMBOL', 'symbol', 'underlying', 'stock_code', 'ticker']);
     const sym = String(rawSym || '').trim().toUpperCase();
     if (!sym) continue;
 
-    const rawOpt = pickField(row, ['OptnTp', 'OPTION_TYP', 'option_type', 'optionType', 'optt', 'type', 'ce_pe']);
+    const rawOpt = pickField(row, ['OptnTp', 'OPTION_TYP', 'option_type', 'optionType', 'right', 'optt', 'type', 'ce_pe']);
     const optStr = String(rawOpt || '').trim().toUpperCase();
     if (optStr !== 'CE' && optStr !== 'PE' && optStr !== 'CALL' && optStr !== 'PUT') continue;
     const optionType: 'CE' | 'PE' = optStr === 'CE' || optStr === 'CALL' ? 'CE' : 'PE';
 
     const date = normalizeDateValue(
-      pickField(row, ['TradDt', 'TIMESTAMP', 'date', 'trade_date', 'tradeDate', 'dt'])
+      pickField(row, ['TradDt', 'trading_day', 'trade_date', 'tradeDate', 'date', 'datetime', 'TIMESTAMP', 'dt'])
     );
     const expiry = normalizeDateValue(
       pickField(row, ['XpryDt', 'EXPIRY_DT', 'expiry', 'expiry_date', 'expiryDate', 'exp'])
     );
     if (!date || !expiry) continue;
 
-    const strike = Number(pickField(row, ['StrkPric', 'STRIKE_PR', 'strike', 'strike_price', 'strikePrice']));
+    const strike = toFiniteNumber(pickField(row, ['StrkPric', 'STRIKE_PR', 'strike', 'strike_price', 'strikePrice']));
     const closeRaw = pickField(row, ['ClsPric', 'CLOSE', 'close', 'premium', 'ltp', 'SttlmPric', 'SETTLE_PR', 'settle']);
-    const close = Number(closeRaw);
+    const close = toFiniteNumber(closeRaw);
     if (!Number.isFinite(strike) || strike <= 0 || !Number.isFinite(close) || close <= 0) continue;
 
     symbolsSet.add(sym);
     if (symFilter && sym !== symFilter && !(symFilter === 'NIFTY' && sym === 'NIFTY50')) continue;
 
-    const settleVal = Number(pickField(row, ['SttlmPric', 'SETTLE_PR', 'settle']));
-    const oiVal = Number(pickField(row, ['OpnIntrst', 'OPEN_INT', 'oi', 'open_interest']));
+    const settleVal = toFiniteNumber(pickField(row, ['SttlmPric', 'SETTLE_PR', 'settle_price', 'settle']));
+    const oiVal = toFiniteNumber(pickField(row, ['OpnIntrst', 'OPEN_INT', 'oi', 'open_interest']));
 
     bars.push({
       date,

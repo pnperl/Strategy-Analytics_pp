@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { InfoTip } from './GoldenGooseTooltip';
+import { HfOptionsVaultPanel } from './HfOptionsVaultPanel';
 import { authFetch } from '../lib/authClient';
 import {
   goldenGooseTradesToCsv,
@@ -31,7 +32,9 @@ import type {
   GoldenGooseRange,
   GoldenGooseTrade,
   VaultOptionBar,
+  VaultVerificationReport,
 } from '../lib/goldenGooseTypes';
+import type { LoadAndVerifyOutput } from '../lib/hfOptionsSources';
 import {
   downloadDriveFileBytes,
   getCachedDriveToken,
@@ -153,6 +156,7 @@ export const GoldenGooseView: React.FC = () => {
     symbols: string[];
     dateRange: [string, string] | null;
   } | null>(null);
+  const [verificationReport, setVerificationReport] = useState<VaultVerificationReport | null>(null);
 
   // STRICT opt-in flag: NEVER silently default to simulated fills!
   const [optedInSimulation, setOptedInSimulation] = useState(false);
@@ -299,10 +303,36 @@ export const GoldenGooseView: React.FC = () => {
         symbols: normalized.detectedSymbols,
         dateRange: normalized.dateRange,
       });
+      setVerificationReport(null);
       setOptedInSimulation(false);
     },
     [symbol]
   );
+
+  const handleHfLoaded = useCallback((output: LoadAndVerifyOutput) => {
+    const r = output.report;
+    const statusTag =
+      r.overallStatus === 'verified_independent'
+        ? 'Independently Cross-Verified'
+        : r.overallStatus === 'mirror_match_only'
+          ? 'Mirror Match Only'
+          : r.overallStatus === 'divergence_detected'
+            ? 'Divergence Detected'
+            : r.overallStatus === 'insufficient_overlap'
+              ? 'Insufficient Overlap'
+              : 'Single Source';
+    setDriveError(null);
+    setVaultBars(output.bars);
+    setVaultMeta({
+      name: output.primarySourceLabel,
+      source: `Hugging Face Public (${statusTag})`,
+      rows: output.bars.length,
+      symbols: Array.from(new Set(output.bars.map((b) => b.symbol))).sort(),
+      dateRange: output.dateRange,
+    });
+    setVerificationReport(r);
+    setOptedInSimulation(false);
+  }, []);
 
   // Google Drive Sign-In + Picker
   const handleDriveSignIn = useCallback(async () => {
@@ -698,8 +728,8 @@ export const GoldenGooseView: React.FC = () => {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-slate-50">
             <HardDrive className="w-4 h-4 text-amber-500" />
-            Historical Option Vault (Google Drive Parquet)
-            <InfoTip text={TIPS.drivePicker} label="Google Drive Parquet Picker" />
+            Historical Option Vault (Hugging Face Public · Google Drive · Local)
+            <InfoTip text={TIPS.drivePicker} label="Historical Option Vault" />
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {driveUser ? (
@@ -858,10 +888,17 @@ export const GoldenGooseView: React.FC = () => {
           </div>
         </div>
 
+        <HfOptionsVaultPanel
+          symbol={symbol}
+          onLoaded={handleHfLoaded}
+          report={verificationReport}
+          onClearReport={() => setVerificationReport(null)}
+        />
+
         {vaultMeta && (
           <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 flex flex-wrap items-center justify-between gap-2">
             <span>
-              <strong>Loaded Real Vault:</strong> {vaultMeta.name} ({vaultMeta.rows.toLocaleString('en-IN')} option bars
+              <strong>Loaded Option Vault ({vaultMeta.source}):</strong> {vaultMeta.name} ({vaultMeta.rows.toLocaleString('en-IN')} daily option bars
               {vaultMeta.dateRange ? ` · ${vaultMeta.dateRange[0]} → ${vaultMeta.dateRange[1]}` : ''})
             </span>
             <button
@@ -869,6 +906,7 @@ export const GoldenGooseView: React.FC = () => {
               onClick={() => {
                 setVaultBars([]);
                 setVaultMeta(null);
+                setVerificationReport(null);
               }}
               className="text-[11px] underline cursor-pointer"
             >
