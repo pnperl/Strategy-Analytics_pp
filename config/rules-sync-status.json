@@ -1,14 +1,14 @@
 {
   "schemaVersion": 1,
-  "lastUpdated": "2026-12-25",
-  "lastRunAt": "2026-12-25T08:17:36.482Z",
+  "lastUpdated": "2026-12-26",
+  "lastRunAt": "2026-12-25T18:55:35.558Z",
   "maxTradingDays": 2,
   "sources": {
     "NSE": {
       "exchange": "NSE",
       "status": "ok",
-      "lastUpdated": "2026-12-25",
-      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
+      "lastUpdated": "2026-12-26",
+      "lastAttemptAt": "2026-12-25T18:55:35.558Z",
       "httpStatus": 200,
       "sourceUrl": "https://www.nseindia.com/api/holiday-master?type=trading",
       "message": "Fetched NSE official feed (HTTP 200).",
@@ -17,8 +17,8 @@
     "BSE": {
       "exchange": "BSE",
       "status": "ok",
-      "lastUpdated": "2026-12-25",
-      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
+      "lastUpdated": "2026-12-26",
+      "lastAttemptAt": "2026-12-25T18:55:35.558Z",
       "httpStatus": 200,
       "sourceUrl": "https://api.upstox.com/v2/market/holidays",
       "message": "Synced automatically via Upstox public holidays API + Upstox BSE contract master (6 futures). Direct api.bseindia.com returned HTTP 200.",
@@ -27,8 +27,8 @@
     "MCX": {
       "exchange": "MCX",
       "status": "ok",
-      "lastUpdated": "2026-12-25",
-      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
+      "lastUpdated": "2026-12-26",
+      "lastAttemptAt": "2026-12-25T18:55:35.558Z",
       "httpStatus": 200,
       "sourceUrl": "https://api.upstox.com/v2/market/holidays",
       "message": "Synced automatically via Upstox public holidays API + Upstox MCX contract master (66 futures). Direct www.mcxindia.com returned HTTP 404.",
