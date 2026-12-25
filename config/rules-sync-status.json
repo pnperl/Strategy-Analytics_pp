@@ -1,24 +1,24 @@
 {
   "schemaVersion": 1,
-  "lastUpdated": "2026-12-24",
-  "lastRunAt": "2026-12-24T06:30:15.903Z",
+  "lastUpdated": "2026-12-25",
+  "lastRunAt": "2026-12-25T08:17:36.482Z",
   "maxTradingDays": 2,
   "sources": {
     "NSE": {
       "exchange": "NSE",
       "status": "ok",
-      "lastUpdated": "2026-12-24",
-      "lastAttemptAt": "2026-12-24T06:30:15.903Z",
+      "lastUpdated": "2026-12-25",
+      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
       "httpStatus": 200,
-      "sourceUrl": "https://nsearchives.nseindia.com/content/fo/fo_secban.csv",
-      "message": "Synced automatically via Upstox public holidays API + NSE Archives F&O ban CSV (5 symbols) + NSE Archives lot-size CSV (5 indices). Direct www.nseindia.com returned HTTP 403.",
+      "sourceUrl": "https://www.nseindia.com/api/holiday-master?type=trading",
+      "message": "Fetched NSE official feed (HTTP 200).",
       "csvFallbackHint": "Download trading holiday/contract/corporate-action/F&O ban CSV from nseindia.com and upload in Market Rules."
     },
     "BSE": {
       "exchange": "BSE",
       "status": "ok",
-      "lastUpdated": "2026-12-24",
-      "lastAttemptAt": "2026-12-24T06:30:15.903Z",
+      "lastUpdated": "2026-12-25",
+      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
       "httpStatus": 200,
       "sourceUrl": "https://api.upstox.com/v2/market/holidays",
       "message": "Synced automatically via Upstox public holidays API + Upstox BSE contract master (6 futures). Direct api.bseindia.com returned HTTP 200.",
@@ -27,11 +27,11 @@
     "MCX": {
       "exchange": "MCX",
       "status": "ok",
-      "lastUpdated": "2026-12-24",
-      "lastAttemptAt": "2026-12-24T06:30:15.903Z",
+      "lastUpdated": "2026-12-25",
+      "lastAttemptAt": "2026-12-25T08:17:36.482Z",
       "httpStatus": 200,
       "sourceUrl": "https://api.upstox.com/v2/market/holidays",
-      "message": "Synced automatically via Upstox public holidays API + Upstox MCX contract master (66 futures). Direct www.mcxindia.com returned HTTP 403.",
+      "message": "Synced automatically via Upstox public holidays API + Upstox MCX contract master (66 futures). Direct www.mcxindia.com returned HTTP 404.",
       "csvFallbackHint": "Download MCX trading holidays/contracts CSV from mcxindia.com and upload in Market Rules."
     }
   },
